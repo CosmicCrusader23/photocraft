@@ -164,6 +164,23 @@ pub struct ShapeDynamics {
     pub brush_projection: bool,
 }
 
+impl ShapeDynamics {
+    /// Whether this enabled section can vary a dab's size, angle, roundness, flips or projection.
+    /// Stored sliders and controls do not affect rendering while the section is disabled.
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (self.size.control != Control::Off
+                || self.size.jitter != 0.0
+                || self.angle.control != Control::Off
+                || self.angle.jitter != 0.0
+                || self.roundness.control != Control::Off
+                || self.roundness.jitter != 0.0
+                || self.flip_x_jitter
+                || self.flip_y_jitter
+                || self.brush_projection)
+    }
+}
+
 /// Scattering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 #[serde(default, rename_all = "camelCase")]
@@ -618,6 +635,11 @@ pub struct BrushSettings {
     /// ([`crate::grid_square`]), whatever its angle or roundness. The Eraser's Block mode.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub square: bool,
+    /// Opacity works as a 50 % switch: a pixel whose coverage × opacity × selection is below
+    /// 0.5 is left alone, from 0.5 up it takes the whole brush colour. Set for the Pencil in
+    /// Indexed Color and Bitmap documents (#17557).
+    #[serde(skip)]
+    pub threshold_opacity: bool,
     // --- dynamics sections ---
     pub shape_dynamics: ShapeDynamics,
     pub scattering: Scattering,
@@ -671,6 +693,7 @@ impl Default for BrushSettings {
             flip_y: false,
             aliased: false,
             square: false,
+            threshold_opacity: false,
             shape_dynamics: ShapeDynamics::default(),
             scattering: Scattering::default(),
             texture: Texture::default(),
