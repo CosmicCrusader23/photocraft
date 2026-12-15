@@ -175,7 +175,8 @@ fn note_missing_links(s: &mut Session, doc: u64, now: &[(String, Vec<u64>, Optio
 }
 
 /// Compare the stamps of document `doc`'s linked files with the ones last seen and update the
-/// layers of the changed ones. Returns `{updated: [layer ids]}`.
+/// layers of the changed ones. Returns `{updated: [layer ids]}`, plus `warnings` for copies drawn
+/// without a PSD warp that could not be read.
 fn apply_link_stamps(s: &mut Session, doc: u64, now: Vec<(String, Vec<u64>, Option<Stamp>)>) -> Result<Value> {
     // The document went to the back meanwhile: it's looked at when it's in front again.
     if s.active().map(|d| d.doc.id.0) != Some(doc) {
@@ -216,22 +217,29 @@ fn apply_link_stamps(s: &mut Session, doc: u64, now: Vec<(String, Vec<u64>, Opti
         }
     }
     let mut updated = Vec::new();
+    let mut warnings = Vec::new();
     for (path, ids) in changed {
         let r = s.edit("Update Modified Content", |d, _| {
+            let mut notes = Vec::new();
             for id in &ids {
+                // Read before the re-render, which draws a copy with an unreadable PSD warp flat (#10518).
+                let note = crate::smart_cmds::unreadable_warp_note(d, LayerId(*id))?;
                 if !crate::smart_cmds::refresh(d, LayerId(*id))? {
                     return Err(EngineError::Other(format!("{path} can't be read")));
                 }
+                notes.extend(note);
             }
-            Ok(())
+            Ok(notes)
         });
         // Not readable (still being written, or not a format smart objects read): the edit left
         // nothing behind, and the file is tried again once it changes again, not on every look.
-        if r.is_ok() {
+        if let Ok(notes) = r {
             updated.extend(ids);
+            warnings.extend(notes);
         }
     }
-    Ok(json!({"updated": updated}))
+    // `warnings` is only there when a copy was drawn without its warp.
+    if warnings.is_empty() { Ok(json!({"updated": updated})) } else { Ok(json!({"updated": updated, "warnings": warnings})) }
 }
 
 #[cfg(test)]

@@ -242,6 +242,7 @@ mod source;
 
 pub(crate) use contents::on_close;
 pub(crate) use contents::replace_placed_contents;
+pub(crate) use contents::unreadable_warp_note;
 pub use contents::{commit_child, contents_of, replace_contents_bytes, replace_contents_from_bytes};
 use contents::{convert_to_embedded, edit_contents, export_contents, is_smart_child, path_param, replace_contents, set_source, update_all};
 use filters::smart_mut;
@@ -344,8 +345,12 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("layer.smartObjects.updateModifiedContent", "Update Modified Content", SO, r##"{"layer":id?}"##, has_linked, |s, p| {
             let id = layer_param(s, p)?;
-            s.edit("Update Modified Smart Object", |doc, _| refresh_or_fail(doc, id))?;
-            Ok(json!({"layer": id.0}))
+            let warnings = s.edit("Update Modified Smart Object", |doc, _| {
+                let note = contents::unreadable_warp_note(doc, id)?;
+                refresh_or_fail(doc, id)?;
+                Ok(note)
+            })?;
+            Ok(json!({"layer": id.0, "warnings": warnings.into_iter().collect::<Vec<_>>()}))
         }),
         spec!(
             "layer.smartObjects.updateChanged",

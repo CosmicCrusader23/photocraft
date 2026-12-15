@@ -67,7 +67,7 @@ fn set_shared_source(s: &mut Session, id: LayerId, label: &str, keep_psd: bool, 
 /// not be read (#10518): import kept the reference application's warped pixels, so the re-render after the source
 /// changes is the first time the copy is drawn without its warp. The note names the instance's id
 /// as well as its name: mockup copies often share one name, and each affected copy gets its own line.
-pub(super) fn unreadable_warp_note(doc: &Document, id: LayerId) -> Result<Option<String>> {
+pub(crate) fn unreadable_warp_note(doc: &Document, id: LayerId) -> Result<Option<String>> {
     let sm = smart(doc, id)?;
     let unreadable = sm.warp.is_none() && sm.psd_raw.as_ref().is_some_and(|raw| photocraft_io::blocks::placed_warp_unreadable(b"SoLd", raw.as_slice()));
     Ok(unreadable.then(|| {
@@ -434,15 +434,19 @@ pub(super) fn update_all(s: &mut Session) -> Result<Value> {
         .map(|(_, _, l)| l.id)
         .collect();
     let mut updated = Vec::new();
+    let mut warnings = Vec::new();
     s.edit("Update All Modified Smart Objects", |doc, _| {
         for id in &ids {
+            // Read before the re-render, which draws a copy with an unreadable PSD warp flat (#10518).
+            let note = unreadable_warp_note(doc, *id)?;
             if refresh(doc, *id)? {
                 updated.push(id.0);
+                warnings.extend(note);
             }
         }
         Ok(())
     })?;
-    Ok(json!({"updated": updated}))
+    Ok(json!({"updated": updated, "warnings": warnings}))
 }
 
 #[cfg(test)]
