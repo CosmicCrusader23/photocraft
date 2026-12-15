@@ -182,14 +182,15 @@ fn embed_all_linked(s: &mut Session, _p: &Value) -> Result<Value> {
     let warnings = s.edit("Embed All Linked Smart Objects", |doc, _| {
         let mut warnings = std::collections::BTreeSet::new();
         for (id, src) in ids.iter().zip(sources) {
+            warnings.extend(contents::unreadable_warp_note(doc, *id)?);
             smart_mut(doc, *id)?.source = src;
-            warnings.extend(rendering::unapplied_filters(smart(doc, *id)?));
+            warnings.extend(rendering::unapplied_filters(smart(doc, *id)?).iter().map(|name| rendering::unapplied_filter_warning(name)));
             refresh_or_fail(doc, *id)?;
         }
         Ok(warnings)
     })?;
     s.smart_links.retain(|l| l.parent != parent || !contents.contains(&l.contents_id));
-    let warnings: Vec<_> = warnings.iter().map(|name| rendering::unapplied_filter_warning(name)).collect();
+    let warnings: Vec<_> = warnings.into_iter().collect();
     Ok(json!({"embedded": ids.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings}))
 }
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
@@ -309,10 +310,18 @@ pub fn specs() -> Vec<CommandSpec> {
             can_reset_transform,
             reset_transform
         ),
-        spec!("layer.smartObjects.saveContents", "Save Contents", &[], "{} (in an Edit Contents document)", is_smart_child, |s, _| {
-            let i = s.active_index().ok_or(EngineError::NoDocument)?;
-            Ok(json!({"updated": commit_child(s, i)?}))
-        }),
+        spec!(
+            "layer.smartObjects.saveContents",
+            "Save Contents",
+            &[],
+            "{} (in an Edit Contents document) -> {updated: bool, warnings: [str]}",
+            is_smart_child,
+            |s, _| {
+                let i = s.active_index().ok_or(EngineError::NoDocument)?;
+                let warnings = commit_child(s, i)?;
+                Ok(json!({"updated": warnings.is_some(), "warnings": warnings.unwrap_or_default()}))
+            }
+        ),
         spec!(
             "layer.smartObjects.replaceContents",
             "Replace Contents…",

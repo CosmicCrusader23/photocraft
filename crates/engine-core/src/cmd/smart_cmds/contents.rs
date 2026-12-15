@@ -42,6 +42,7 @@ fn set_shared_source(s: &mut Session, id: LayerId, label: &str, keep_psd: bool, 
         for &instance in &changed {
             // The frame the replaced contents filled, measured while they are still the source.
             let frame = if fit { contents_frame(doc, smart(doc, instance)?) } else { None };
+            warnings.extend(unreadable_warp_note(doc, instance)?);
             smart_mut(doc, instance)?.source = new.clone();
             if !keep_psd {
                 detach_psd(doc.layer_mut(instance).ok_or(EngineError::NoLayer(instance))?);
@@ -60,6 +61,19 @@ fn set_shared_source(s: &mut Session, id: LayerId, label: &str, keep_psd: bool, 
     // Every instance changed, not only `layer`: list them, so a caller doesn't repeat the
     // command once per copy (#4075).
     Ok(json!({"layer": id.0, "instances": changed.iter().map(|l| l.0).collect::<Vec<_>>(), "warnings": warnings}))
+}
+
+/// What the caller must be told when instance `id` came from a PSD placed layer whose warp could
+/// not be read (#10518): import kept the reference application's warped pixels, so the re-render after the source
+/// changes is the first time the copy is drawn without its warp. The note names the instance's id
+/// as well as its name: mockup copies often share one name, and each affected copy gets its own line.
+pub(super) fn unreadable_warp_note(doc: &Document, id: LayerId) -> Result<Option<String>> {
+    let sm = smart(doc, id)?;
+    let unreadable = sm.warp.is_none() && sm.psd_raw.as_ref().is_some_and(|raw| photocraft_io::blocks::placed_warp_unreadable(b"SoLd", raw.as_slice()));
+    Ok(unreadable.then(|| {
+        let name = doc.layer(id).map(|l| l.name.clone()).unwrap_or_default();
+        format!("layer \"{name}\" (id {}): its warp from the PSD could not be read, so the new contents are drawn without it", id.0)
+    }))
 }
 
 /// Embed Linked: every linked smart object that shares this layer's file path becomes embedded in
@@ -90,6 +104,7 @@ pub(super) fn convert_to_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     let (parent, warnings) = s.edit("Embed Linked Smart Object", |doc, _| {
         let mut warnings = std::collections::BTreeSet::new();
         for &instance in &changed {
+            warnings.extend(unreadable_warp_note(doc, instance)?);
             smart_mut(doc, instance)?.source = new.clone();
             warnings.extend(unapplied_filters(smart(doc, instance)?).iter().map(|name| unapplied_filter_warning(name)));
             refresh_or_fail(doc, instance)?;
@@ -349,11 +364,12 @@ pub(super) fn edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Writes an Edit Contents document back into all its parent instances (one undoable step in the
-/// parent) and marks it saved. Returns false if `index` isn't an Edit Contents document.
-pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
-    let Some(st) = s.docs.get(index) else { return Ok(false) };
+/// parent) and marks it saved. Returns `None` if `index` isn't an Edit Contents document, else the
+/// warnings for the instances it re-rendered (a PSD warp that could not be read, #10518).
+pub fn commit_child(s: &mut Session, index: usize) -> Result<Option<Vec<String>>> {
+    let Some(st) = s.docs.get(index) else { return Ok(None) };
     let child = st.doc.clone();
-    let Some(link) = s.smart_links.iter().find(|l| l.child == child.id).copied() else { return Ok(false) };
+    let Some(link) = s.smart_links.iter().find(|l| l.child == child.id).copied() else { return Ok(None) };
     let parent = s.docs.iter().position(|d| d.doc.id == link.parent).ok_or_else(|| other("the smart object's document was closed"))?;
     let bytes = Arc::new(encode_source(&child)?);
     let prev = s.active;
@@ -364,7 +380,9 @@ pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
         if ids.is_empty() {
             return Err(other("the smart object's instances were removed"));
         }
+        let mut warnings = Vec::new();
         for id in ids {
+            warnings.extend(unreadable_warp_note(doc, id)?);
             let sm = smart_mut(doc, id)?;
             let name = match &sm.source {
                 SmartSource::Embedded { file_name, .. } => file_name.as_str(),
@@ -375,15 +393,15 @@ pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
             detach_psd(doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?);
             refresh_or_fail(doc, id)?;
         }
-        Ok(())
+        Ok(warnings)
     });
     s.active = prev;
     s.note_active_change();
-    r?;
+    let warnings = r?;
     if let Some(st) = s.docs.get_mut(index) {
         st.saved_revision = st.revision;
     }
-    Ok(true)
+    Ok(Some(warnings))
 }
 
 /// Called before a document closes: drops its Edit Contents links. Closing an Edit Contents

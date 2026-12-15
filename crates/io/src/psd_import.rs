@@ -683,6 +683,12 @@ impl Ctx<'_> {
                 let (id, transform) = blocks::parse_smart(k, &b.data);
                 // Distort / Perspective: the fourth corner (the affine `transform` drops it).
                 let perspective = blocks::parse_smart_perspective(k, &b.data);
+                if blocks::placed_warp_unreadable(k, &b.data) {
+                    // The stored pixels are Photoshop's warped render; only a re-render loses it.
+                    self.warn(format!(
+                        "layer \"{name}\": its smart object warp could not be read; the layer keeps its warped pixels, but Replace Contents and other re-renders draw its contents without the warp"
+                    ));
+                }
                 Placement { id, transform, perspective, warp: blocks::parse_placed_warp(k, &b.data) }
             }
             None => Placement::default(),
