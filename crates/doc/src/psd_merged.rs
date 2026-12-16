@@ -113,6 +113,7 @@ fn same_layer(a: &Layer, b: &Layer) -> bool {
         frame,
         psd_blocks,
         psd_id,
+        psd_rect,
         fill_cache,
         link_group,
         excluded_channels,
@@ -144,6 +145,7 @@ fn same_layer(a: &Layer, b: &Layer) -> bool {
         && frame == &b.frame
         && psd_blocks == &b.psd_blocks
         && psd_id == &b.psd_id
+        && psd_rect == &b.psd_rect
         && fill_cache == &b.fill_cache
         && link_group == &b.link_group
         && excluded_channels == &b.excluded_channels
