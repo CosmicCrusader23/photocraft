@@ -131,7 +131,15 @@ fn import_abr(s: &mut Session, p: &Value) -> Result<Value> {
             let p = &params;
             let (bytes, stem) = file_bytes_limited(p, cmd, ".abr file", MAX_ABR_FILE_BYTES)?;
             let group = match p.get("group") {
-                Some(v) => v.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(cmd, "`group` must be a non-empty string"))?.to_string(),
+                Some(v) => {
+                    let g = v.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(cmd, "`group` must be a non-empty string"))?;
+                    // The other brush commands' limit; the preset store refuses a much longer name.
+                    let max = crate::brush_preset_cmds::MAX_NAME;
+                    if g.chars().count() > max {
+                        return Err(bad(cmd, format!("`group` is longer than {max} characters")));
+                    }
+                    g.to_string()
+                }
                 None if !stem.is_empty() => stem,
                 None => "Imported Brushes".to_string(),
             };

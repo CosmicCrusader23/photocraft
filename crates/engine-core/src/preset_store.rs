@@ -457,6 +457,69 @@ struct Synced {
     stale: bool,
 }
 
+/// The user presets that their group's file doesn't hold as they are now.
+struct Unwritten {
+    /// Per preset index.
+    saved: Vec<bool>,
+    /// Lowercased name → how many such presets have it. A file that holds a preset of one of
+    /// these names may hold its only saved copy.
+    names: HashMap<String, usize>,
+}
+
+impl Unwritten {
+    fn new(groups: &HashMap<String, Synced>, presets: &[BrushPreset], order: &[(String, Vec<usize>)], files: &[String]) -> Self {
+        let mut out = Unwritten { saved: vec![false; presets.len()], names: HashMap::new() };
+        for ((_, idx), file) in order.iter().zip(files) {
+            let held: HashMap<&str, &BrushPreset> = groups.get(file).into_iter().flat_map(|g| g.presets.iter()).map(|p| (p.name.as_str(), p)).collect();
+            for &i in idx {
+                let Some(p) = presets.get(i) else { continue };
+                if held.get(p.name.as_str()) == Some(&p) {
+                    out.saved[i] = true;
+                } else {
+                    *out.names.entry(p.name.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The presets at `idx` were written.
+    fn written(&mut self, idx: &[usize], presets: &[BrushPreset]) {
+        for &i in idx {
+            let (Some(saved), Some(p)) = (self.saved.get_mut(i), presets.get(i)) else { continue };
+            if std::mem::replace(saved, true) {
+                continue;
+            }
+            let name = p.name.to_ascii_lowercase();
+            if let Some(n) = self.names.get_mut(&name) {
+                *n -= 1;
+                if *n == 0 {
+                    self.names.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn holds_name(&self, name: &str) -> bool {
+        !self.names.is_empty() && self.names.contains_key(&name.to_ascii_lowercase())
+    }
+}
+
+/// `items` with each of `retained` put back at its position in the group's old file (ascending).
+fn with_retained<T>(items: Vec<T>, retained: impl IntoIterator<Item = (usize, T)>) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut items = items.into_iter();
+    for (at, p) in retained {
+        while out.len() < at {
+            let Some(item) = items.next() else { break };
+            out.push(item);
+        }
+        out.push(p);
+    }
+    out.extend(items);
+    out
+}
+
 /// The default byte budget of decoded full-size tips kept for reuse ([`PresetStore::load_tile`]).
 pub const TIP_CACHE_BYTES: u64 = 256 << 20;
 
@@ -949,8 +1012,9 @@ impl PresetStore {
             }
         }
         // The index keeps the groups in first-appearance order; they are written with the ones that
-        // take presets they don't hold yet first, so a preset moved out of one group is never dropped
-        // from its old file before its new group is safely written.
+        // take presets they don't hold yet first. A group that loses a preset whose new group isn't
+        // written (yet, or at all: a failed write, an unreadable file) keeps that preset in its file,
+        // so the last saved copy is never dropped; every other change is still saved.
         let files: Vec<String> = order.iter().map(|(group, _)| group_file_name(group)).collect();
         let mut writes: Vec<usize> = (0..order.len()).collect();
         writes.sort_by_cached_key(|&k| {
@@ -959,65 +1023,82 @@ impl PresetStore {
             let gains = idx.iter().filter_map(|&i| presets.get(i)).any(|p| !held.as_ref().is_some_and(|h| h.contains(p.name.as_str())));
             !gains
         });
-        // Stop the ordinary write pass after a failure: the old files may be the only copy of
-        // presets we couldn't save. The next sync retries, with conservative deletion-only
-        // recovery below when the store is full.
+        let mut unwritten = Unwritten::new(&self.groups, presets, &order, &files);
         let mut failed = false;
         let mut full = false;
         let mut pending = false;
         // Groups whose file could not be written this time: a file they were loaded from stays.
         let mut unsaved: HashSet<&str> = HashSet::new();
-        for k in writes {
-            let (group, idx) = &order[k];
-            let file = files[k].clone();
-            let unchanged = self
-                .groups
-                .get(&file)
-                .is_some_and(|s| !s.stale && s.presets.len() == idx.len() && s.presets.iter().zip(idx).all(|(a, &i)| presets.get(i) == Some(a)));
-            if unchanged || failed {
-                continue;
-            }
-            if self.skipped.contains(&file) {
-                let message = format!(
-                    "Couldn't save brush presets `{}`: {file} could not be read, so it was left unchanged",
-                    if group.is_empty() { "(ungrouped)" } else { group }
-                );
-                if self.sync_warned.insert(message.clone()) {
-                    self.warnings.push(message);
+        // The second pass drops the presets the first one had to keep, where their new group has
+        // been written since (two groups that swapped presets, for one).
+        for last_pass in [false, true] {
+            let mut again = Vec::new();
+            for k in std::mem::take(&mut writes) {
+                let (group, idx) = &order[k];
+                let file = &files[k];
+                let unchanged = self
+                    .groups
+                    .get(file)
+                    .is_some_and(|s| !s.stale && s.presets.len() == idx.len() && s.presets.iter().zip(idx).all(|(a, &i)| presets.get(i) == Some(a)));
+                if unchanged {
+                    continue;
                 }
-                unsaved.insert(group);
-                continue;
+                if self.skipped.contains(file) {
+                    let message = format!(
+                        "Couldn't save brush presets `{}`: {file} could not be read, so it was left unchanged",
+                        if group.is_empty() { "(ungrouped)" } else { group }
+                    );
+                    if self.sync_warned.insert(message.clone()) {
+                        self.warnings.push(message);
+                    }
+                    unsaved.insert(group);
+                    continue;
+                }
+                let retained = self.retained_presets(file, idx, presets, &unwritten);
+                pending |= last_pass && !retained.is_empty();
+                match self.write_group_retaining(file, group, idx, presets, retained) {
+                    Ok(kept_any) => {
+                        unwritten.written(idx, presets);
+                        if kept_any {
+                            again.push(k);
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        full |= e.starts_with(STORE_FULL);
+                        pending = true;
+                        unsaved.insert(group);
+                        let message = format!("Couldn't save brush presets `{}`: {e}", if group.is_empty() { "(ungrouped)" } else { group });
+                        if self.sync_warned.insert(message.clone()) {
+                            self.warnings.push(message);
+                        }
+                    }
+                }
             }
-            let mut items: Vec<&mut BrushPreset> = std::sync::Arc::make_mut(presets).iter_mut().filter(|p| !p.builtin && p.group == *group).collect();
-            if let Err(e) = self.write_group(&file, group, &mut items) {
-                failed = true;
-                full = e.starts_with(STORE_FULL);
+            writes = again;
+        }
+        // Groups that are gone, unless a write failed above or one of their presets moved to a group
+        // that isn't written. When a write failed because the store is full, the groups whose presets
+        // were all deleted (none moved elsewhere) are still removed: that is what frees the space the
+        // pending write needs. A group stays while a preset not written yet still points to one of its
+        // tips. A file whose presets moved to a group that failed to save (a renamed built-in group,
+        // #17654) is kept with its tips, and the next sync tries again.
+        let (kept, pending_tips) =
+            if full { self.recover_full_store(presets, &order, &files) } else { (HashSet::new(), self.unwritten_tips(presets, &order, &files)) };
+        let mut gone: Vec<String> = Vec::new();
+        for (f, g) in self.groups.iter().filter(|(f, _)| !files.contains(f)) {
+            if g.presets.iter().any(|p| unwritten.holds_name(&p.name)) {
                 pending = true;
-                unsaved.insert(group);
-                let message = format!("Couldn't save brush presets `{}`: {e}", if group.is_empty() { "(ungrouped)" } else { group });
-                if self.sync_warned.insert(message.clone()) {
-                    self.warnings.push(message);
-                }
+            }
+            let removable = if failed {
+                full && !g.presets.iter().any(|p| kept.contains(&p.name.to_ascii_lowercase())) && !g.tips.iter().any(|t| pending_tips.contains(t))
+            } else {
+                !g.presets.iter().any(|p| unwritten.holds_name(&p.name))
+            };
+            if removable && !g.presets.iter().any(|p| unsaved.contains(p.group.as_str())) {
+                gone.push(f.clone());
             }
         }
-        // Groups that are gone, unless a write failed above. When the write failed because the store
-        // is full, the groups whose presets were all deleted (none moved elsewhere) are still removed:
-        // that is what frees the space the pending write needs. A group stays while a preset not
-        // written yet still points to one of its tips: deleting that tip would lose its only copy.
-        // A file whose presets moved to a group that failed to save (a renamed built-in group,
-        // #17654) is kept with its tips, and the next sync tries again.
-        let (kept, pending_tips) = if full { self.recover_full_store(presets, &order, &files) } else { (HashSet::new(), HashSet::new()) };
-        let gone: Vec<String> = self
-            .groups
-            .iter()
-            .filter(|(f, g)| {
-                !files.contains(f)
-                    && !g.presets.iter().any(|p| unsaved.contains(p.group.as_str()))
-                    && (!failed
-                        || (full && !g.presets.iter().any(|p| kept.contains(&p.name.to_ascii_lowercase())) && !g.tips.iter().any(|t| pending_tips.contains(t))))
-            })
-            .map(|(f, _)| f.clone())
-            .collect();
         for f in gone {
             match self.backend.remove(&f) {
                 Ok(()) => drop(self.groups.remove(&f)),
@@ -1085,7 +1166,49 @@ impl PresetStore {
         Ok(())
     }
 
-    fn pending_full_store_tips(&self, presets: &[BrushPreset], order: &[(String, Vec<usize>)], files: &[String]) -> HashSet<String> {
+    /// The presets `file` must keep although its group no longer has them: a preset of that name is
+    /// in a group that isn't written, so this may be its only saved copy. With their positions.
+    fn retained_presets(&self, file: &str, idx: &[usize], presets: &[BrushPreset], unwritten: &Unwritten) -> Vec<(usize, BrushPreset)> {
+        let Some(old) = self.groups.get(file).filter(|_| !unwritten.names.is_empty()) else { return Vec::new() };
+        let names: HashSet<String> = idx.iter().filter_map(|&i| presets.get(i)).map(|p| p.name.to_ascii_lowercase()).collect();
+        old.presets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| unwritten.holds_name(&p.name) && !names.contains(&p.name.to_ascii_lowercase()))
+            .map(|(at, p)| (at, p.clone()))
+            .collect()
+    }
+
+    /// [`Self::write_group`] for a group's presets (`idx`) plus the `retained` ones. Writes nothing
+    /// when the file already holds exactly that. `true` when presets were retained.
+    fn write_group_retaining(
+        &mut self,
+        file: &str,
+        group: &str,
+        idx: &[usize],
+        presets: &mut Arc<Vec<BrushPreset>>,
+        mut retained: Vec<(usize, BrushPreset)>,
+    ) -> Result<bool, String> {
+        let kept_any = !retained.is_empty();
+        if kept_any {
+            let current: Vec<&BrushPreset> = idx.iter().filter_map(|&i| presets.get(i)).collect();
+            let want = with_retained(current, retained.iter().map(|(at, p)| (*at, p)));
+            if want.len() > MAX_PRESETS_PER_GROUP {
+                return Err(format!("{} presets (limit {MAX_PRESETS_PER_GROUP})", want.len()));
+            }
+            if self.groups.get(file).is_some_and(|s| !s.stale && s.presets.iter().eq(want.iter().copied())) {
+                return Ok(true);
+            }
+        }
+        let current: Vec<&mut BrushPreset> = Arc::make_mut(presets).iter_mut().filter(|p| !p.builtin && p.group == *group).collect();
+        let mut items = with_retained(current, retained.iter_mut().map(|(at, p)| (*at, p)));
+        self.write_group(file, group, &mut items)?;
+        Ok(kept_any)
+    }
+
+    /// The stored tips of the presets in groups whose file isn't up to date: they stay on disk
+    /// even when no group file references them any more.
+    fn unwritten_tips(&self, presets: &[BrushPreset], order: &[(String, Vec<usize>)], files: &[String]) -> HashSet<String> {
         let mut pending_tips = HashSet::new();
         for (k, (_, idx)) in order.iter().enumerate() {
             let written = self
@@ -1106,7 +1229,8 @@ impl PresetStore {
         pending_tips
     }
 
-    /// Reclaim space only from deletion-only groups; return names and tips still needed by unwritten groups.
+    /// Reclaim space only from deletion-only groups. Returns the lowercased names of all user presets
+    /// (written or not, so callers stay conservative) and the tips still needed by unwritten groups.
     fn recover_full_store(
         &mut self,
         presets: &mut Arc<Vec<BrushPreset>>,
@@ -1114,7 +1238,7 @@ impl PresetStore {
         files: &[String],
     ) -> (HashSet<String>, HashSet<String>) {
         let kept = presets.iter().filter(|p| !p.builtin).map(|p| p.name.to_ascii_lowercase()).collect::<HashSet<_>>();
-        let pending_tips = self.pending_full_store_tips(presets, order, files);
+        let pending_tips = self.unwritten_tips(presets, order, files);
         for (k, (group, idx)) in order.iter().enumerate() {
             let file = &files[k];
             let safe = self.groups.get(file).is_some_and(|old| {
@@ -1392,15 +1516,13 @@ impl PresetStoreExt for Session {
         } else {
             name_id_shortcuts(self, &action_ids);
             let ActionsFile { actions, sets, .. } = disk.to_file();
-            for action in actions {
-                // A name the session already has is refused: the session's wins.
-                let _ = self.actions_mut().list.push(action);
-            }
-            for set in sets {
-                let _ = self.actions_mut().list.new_set(&set);
-            }
-            // The merged list differs from the file even when nothing was added.
-            self.actions_mut().list.touch();
+            // A name the session already has is left out: the session's wins. Names are checked
+            // against a set (`ActionList::push` scans the whole list for every action).
+            let mut names: HashSet<String> = self.actions().list.actions().iter().map(|a| a.name.clone()).collect();
+            let actions = actions.into_iter().filter(|a| !a.name.trim().is_empty() && names.insert(a.name.clone())).collect();
+            let sets = sets.iter().map(|set| set.trim()).filter(|set| !set.is_empty()).map(str::to_owned).collect();
+            // Also marks the list changed: it differs from the file even when nothing was added.
+            self.actions_mut().list.merge_file(ActionsFile::new(actions, sets), false, |_, _| {});
         }
         self.brush_presets_changed();
         self.sync_preset_store();

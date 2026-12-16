@@ -1205,6 +1205,107 @@ fn an_unreadable_group_file_does_not_stop_the_other_groups_from_being_saved() {
 }
 
 #[test]
+fn a_group_that_cannot_be_saved_does_not_stop_edits_to_the_other_groups() {
+    let dir = TempDir::new("failing-group-others");
+    let (mut s, _) = session(&dir);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).push(sampled("Y", "YG", tip8(8, 8, 1)));
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    let presets = std::sync::Arc::make_mut(&mut *s.tools.presets);
+    presets.push(sampled("Z", &"g".repeat(MAX_GROUP_NAME_BYTES + 1), tip8(8, 8, 2)));
+    presets.iter_mut().find(|p| p.name == "Y").unwrap().brush.size = 77.0;
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    assert_ne!(s.preset_store().unwrap().synced_rev, Some(s.tools.presets_rev));
+    let (t, _) = session(&dir);
+    assert_eq!(photocraft_paint::presets::find(&t.tools.presets, "Y").map(|p| p.brush.size), Some(77.0));
+}
+
+#[test]
+fn a_group_that_gains_a_preset_keeps_the_one_moved_to_a_failing_group() {
+    let dir = TempDir::new("gain-and-lose");
+    let (mut s, _) = session(&dir);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).extend([sampled("Q", "A", tip8(8, 8, 1)), sampled("P", "A", tip8(8, 8, 2))]);
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    let presets = std::sync::Arc::make_mut(&mut *s.tools.presets);
+    presets.iter_mut().find(|p| p.name == "P").unwrap().group = "g".repeat(MAX_GROUP_NAME_BYTES + 1);
+    presets.push(sampled("R", "A", tip8(8, 8, 3)));
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    let (t, w) = session(&dir);
+    assert!(w.is_empty(), "{w:?}");
+    for name in ["Q", "P", "R"] {
+        assert!(photocraft_paint::presets::find(&t.tools.presets, name).is_some(), "{name}");
+    }
+    // Once the move can be written, the old group lets go of the preset.
+    std::sync::Arc::make_mut(&mut *s.tools.presets).iter_mut().find(|p| p.name == "P").unwrap().group = "B".into();
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    assert_eq!(s.preset_store().unwrap().synced_rev, Some(s.tools.presets_rev));
+    let held = &s.preset_store().unwrap().groups[&group_file_name("A")].presets;
+    assert!(held.iter().all(|p| p.name != "P"));
+}
+
+#[test]
+fn groups_that_swap_presets_are_both_saved_in_one_sync() {
+    let dir = TempDir::new("swap-groups");
+    let (mut s, _) = session(&dir);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).extend([sampled("P", "A", tip8(8, 8, 1)), sampled("Q", "B", tip8(8, 8, 2))]);
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    for p in std::sync::Arc::make_mut(&mut *s.tools.presets).iter_mut().filter(|p| !p.builtin) {
+        p.group = if p.name == "P" { "B".into() } else { "A".into() };
+    }
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    assert_eq!(s.preset_store().unwrap().synced_rev, Some(s.tools.presets_rev));
+    let held = |group: &str| s.preset_store().unwrap().groups[&group_file_name(group)].presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!((held("A"), held("B")), (vec!["Q".to_string()], vec!["P".to_string()]));
+}
+
+#[test]
+fn a_preset_moved_into_an_unreadable_group_keeps_its_old_file() {
+    let dir = TempDir::new("move-into-skipped");
+    let (mut s, _) = session(&dir);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).extend([sampled("P", "A", tip8(8, 8, 1)), sampled("S", "Skip", tip8(8, 8, 2))]);
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    DirBackend::new(&dir.0).write(&group_file_name("Skip"), b"{not json").unwrap();
+    let (mut s, _) = session(&dir);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).iter_mut().find(|p| p.name == "P").unwrap().group = "Skip".into();
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    assert_ne!(s.preset_store().unwrap().synced_rev, Some(s.tools.presets_rev), "the move is still pending");
+    let (t, _) = session(&dir);
+    assert_eq!(photocraft_paint::presets::find(&t.tools.presets, "P").map(|p| p.group.clone()), Some("A".into()));
+}
+
+#[test]
+fn stored_actions_merge_behind_the_sessions_own() {
+    let mem = MemBackend::default();
+    let file = br#"{"version":1,"actions":[{"name":"Both","steps":[["select.all",{}]]},{"name":"Disk","steps":[],"set":"Kept"}],"sets":["Empty"]}"#;
+    mem.files.lock().unwrap().insert(ACTIONS_FILE.into(), file.to_vec());
+    let mut s = crate::session();
+    s.actions_mut().list.push(crate::actions_cmds::Action::new("Both", Vec::new())).unwrap();
+    s.attach_preset_store(open(Box::new(mem)));
+    let list = &s.actions().list;
+    assert_eq!(list.actions().iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Both", "Disk"]);
+    assert!(list.actions()[0].steps.is_empty(), "the session's action wins");
+    assert_eq!(list.sets(), ["Kept", "Empty"]);
+}
+
+#[test]
+fn import_brushes_refuses_a_group_name_the_store_cannot_save() {
+    let mut s = crate::session();
+    let abr = abr_with_folders(&[("Ink", &[])]);
+    let group = "g".repeat(MAX_GROUP_NAME_BYTES + 1);
+    let e = s.execute("brush.presets.importAbr", json!({"data": photocraft_paint::tile::b64_encode(&abr), "group": group})).unwrap_err();
+    assert!(e.to_string().contains("longer than"), "{e}");
+    assert!(user(&s).is_empty());
+}
+
+#[test]
 fn deleting_presets_frees_the_space_a_full_store_needs() {
     let dir = TempDir::new("full-store");
     let (mut s, _) = session(&dir);
