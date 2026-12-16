@@ -133,15 +133,13 @@ impl Warp {
     pub fn on_path_for_layout(shape: &TextShape, layout: &TextLayout) -> Option<Warp> {
         let lower_half = matches!(shape, TextShape::Path { path, lower_half: true, .. } if path.closed) && !layout.vertical;
         let left = |lines: &[LineInfo]| lines.iter().map(|l| f64::from(l.x0)).filter(|x| x.is_finite()).reduce(f64::min);
-        let right = |lines: &[LineInfo]| lines.iter().map(|l| f64::from(l.x1)).filter(|x| x.is_finite()).reduce(f64::max);
         // The lines after the first need a second baseline below the first to go on a run of their own.
         let lower = layout.lines.split_first().filter(|_| lower_half).and_then(|(first, rest)| {
             let (upper, lower) = (f64::from(first.baseline), f64::from(rest.first()?.baseline));
             // Halfway between the first two baselines: a glyph, a caret or a decoration belongs to
             // the line whose baseline is nearer, whatever its own height (boxes of lines at
             // ordinary leading overlap, so no y between them clears both).
-            let run =
-                LowerRun { split: (upper + lower) / 2.0, shift: upper - lower, text_start: left(rest).unwrap_or(0.0), text_end: right(rest).unwrap_or(0.0) };
+            let run = LowerRun { split: (upper + lower) / 2.0, shift: upper - lower, text_start: left(rest).unwrap_or(0.0) };
             (upper.is_finite() && lower.is_finite() && lower > upper).then_some((first, run))
         });
         let text_start = match &lower {
@@ -199,14 +197,18 @@ impl Warp {
         Some(offset)
     }
 
-    /// Where a click at (`x`, `y`) lands in the laid-out text of path text: the text-space x of
-    /// [`Warp::path_text_x_near_text`] and, when the point is on the lower run of path text with
-    /// `lower_half`, the text-space y of its line (that run's x runs the other way round the path).
-    pub fn path_hit_near_text(&self, x: f64, y: f64, text_end: f64) -> Option<(f64, Option<f64>)> {
+    /// Where a click at (`x`, `y`) lands in path text laid out as `layout`: a text-space x and,
+    /// for path text with `lower_half`, the index of the line the click is on (the lower run's x
+    /// runs the other way round the path). Other path text has no line: the x is that of
+    /// [`Warp::path_text_x_near_text`].
+    pub fn path_hit_near_text(&self, x: f64, y: f64, layout: &TextLayout) -> Option<(f64, Option<usize>)> {
         let Kind::Path(frame) = &self.0 else { return None };
-        match frame.lower_hit(x, y) {
-            Some((offset, line_y)) => Some((offset, Some(line_y))),
-            None => self.path_text_x_near_text(x, y, text_end).map(|offset| (offset, None)),
+        match frame.line_hit(x, y, &layout.lines) {
+            Some((offset, line)) => Some((offset, Some(line))),
+            None => {
+                let text_end = layout.line_bounds().map_or(0.0, |bounds| f64::from(bounds[2]));
+                self.path_text_x_near_text(x, y, text_end).map(|offset| (offset, None))
+            }
         }
     }
 
@@ -394,8 +396,6 @@ struct LowerRun {
     shift: f64,
     /// Left edge of the lower lines after alignment, where their one lap of capacity starts.
     text_start: f64,
-    /// Right end of the longest lower line.
-    text_end: f64,
 }
 
 impl PathFrame {
@@ -587,31 +587,53 @@ impl PathFrame {
         self.lower.filter(|lower| !self.vertical && y > lower.split)
     }
 
-    /// Where a click at (`x`, `y`) on the lower run lands in the lower lines' text space: the x
-    /// along them (nearer end of their text across a closed path's gap) and the y to find the line
-    /// by. `None` when the point is not on the lower run's side of the path: the lower lines
-    /// stand on the path with their tops toward the side opposite the first line's.
-    fn lower_hit(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        let lower = self.lower.filter(|_| !self.vertical)?;
+    /// Which of `lines` a click at (`x`, `y`) is on when some of them are on the lower run, and
+    /// the text-space x along that line (its nearer end when the click is beside it). The click's
+    /// offset across the path is compared with each line's ascent and descent around its baseline
+    /// (moved by `shift` on the lower run, so lines past the second reach outside the path), and
+    /// its place along the path with the line's extent; where boxes overlap, the line whose box
+    /// is centred nearer wins. `None` without a lower run.
+    fn line_hit(&self, x: f64, y: f64, lines: &[LineInfo]) -> Option<(f64, usize)> {
+        self.lower.filter(|_| !self.vertical)?;
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
         let arc = self.project(x, y);
         let (p, t) = self.at(arc);
         let side = (x - p.0) * -t.1 + (y - p.1) * t.0;
-        if side.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return None;
-        }
         let length = self.length();
-        let (lo, hi) = match self.range_length {
-            Some(span) => (0.0, span.min(length)),
-            None => (lower.text_start, lower.text_end.max(lower.text_start)),
-        };
-        let mut offset = (self.lower_arc(arc) - lo).rem_euclid(length) + lo;
-        if offset > hi {
-            offset = if offset - hi < lo + length - offset { hi } else { lo };
+        let mut best: Option<((f64, f64), (f64, usize))> = None;
+        for (index, line) in lines.iter().enumerate() {
+            let baseline = f64::from(line.baseline);
+            let (text_x, text_y) = match self.lower_run(baseline) {
+                Some(lower) => (self.lower_arc(arc), -side - lower.shift),
+                None => (arc - self.start, side),
+            };
+            let (mut x0, mut x1) = (f64::from(line.x0), f64::from(line.x1));
+            if let Some(span) = self.range_length {
+                let span = span.clamp(0.0, length);
+                (x0, x1) = (x0.clamp(0.0, span), x1.clamp(0.0, span));
+            }
+            let (top, bottom) = (baseline - f64::from(line.ascent), baseline + f64::from(line.descent));
+            if ![x0, x1, top, bottom].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let x1 = x1.max(x0);
+            let offset = (text_x - x0).rem_euclid(length) + x0;
+            let (offset, along) = if offset <= x1 {
+                (offset, 0.0)
+            } else if offset - x1 < x0 + length - offset {
+                (x1, offset - x1)
+            } else {
+                (x0, x0 + length - offset)
+            };
+            let across = (top - text_y).max(text_y - bottom).max(0.0);
+            let score = (along.hypot(across), (text_y - (top + bottom) / 2.0).abs());
+            if best.is_none_or(|(b, _)| score.0.total_cmp(&b.0).then(score.1.total_cmp(&b.1)).is_lt()) {
+                best = Some((score, (offset, index)));
+            }
         }
-        Some((offset, -side - lower.shift))
+        best.map(|(_, hit)| hit)
     }
 
     /// Arc length, in the direction of travel, where text-space `x` of a lower line lands: the

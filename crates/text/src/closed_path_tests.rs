@@ -261,7 +261,7 @@ fn lower_half_puts_the_lines_after_the_first_upright_opposite_the_start() {
 #[test]
 fn lower_half_marks_follow_their_line_when_the_boxes_overlap() {
     let line = |baseline: f32| crate::layout::LineInfo { range: 0..0, baseline, x0: -30.0, x1: 30.0, ascent: 20.0, descent: 6.0, paragraph: 0 };
-    let layout = crate::TextLayout { lines: vec![line(0.0), line(24.0)], ..Default::default() };
+    let layout = crate::TextLayout { lines: vec![line(0.0), line(24.0), line(48.0)], ..Default::default() };
     let mut path = ellipse();
     path.closed = true;
     let shape = TextShape::Path { path, start: 0.0, end: None, flip: false, lower_half: true };
@@ -271,15 +271,18 @@ fn lower_half_marks_follow_their_line_when_the_boxes_overlap() {
     let (second_top, second_bottom) = (w.apply_on_line(0.0, 4.0, 24.0), w.apply_on_line(0.0, 30.0, 24.0));
     assert!(first_bottom.1 < 60.0 && first_top.1 < 60.0, "the first line is on the upper run: {first_bottom:?} {first_top:?}");
     assert!(second_top.1 > 60.0 && second_bottom.1 > 60.0, "the second line is on the lower run: {second_top:?} {second_bottom:?}");
-    // A click on the lower lines (10 px above their baseline) lands at the same x and line there.
-    for cx in [-20.0, 10.0] {
-        let p = w.apply_on_line(cx, 14.0, 24.0);
-        let (offset, line_y) = w.path_hit_near_text(p.0, p.1, 30.0).unwrap();
-        assert!((offset - cx).abs() < 1.0, "x {cx}: {offset}");
-        assert!(line_y.is_some_and(|y| (y - 14.0).abs() < 1.0), "x {cx}: {line_y:?}");
+    // A click lands at the same x on the line whose box it is in: a descender of the first line
+    // on the inner side of the path, and the second line's descender and the whole third line
+    // on the outer side of the lower run.
+    for (y, index) in [(-10.0, 0), (4.0, 0), (14.0, 1), (27.0, 1), (40.0, 2), (51.0, 2)] {
+        let baseline = f64::from(layout.lines[index].baseline);
+        for cx in [-20.0, 10.0] {
+            let p = w.apply_on_line(cx, y, baseline);
+            let (offset, line) = w.path_hit_near_text(p.0, p.1, &layout).unwrap();
+            assert!((offset - cx).abs() < 1.0, "x {cx} y {y}: {offset}");
+            assert_eq!(line, Some(index), "x {cx} y {y}");
+        }
     }
-    let (_, outside) = w.path_hit_near_text(100.0, -10.0, 30.0).unwrap();
-    assert_eq!(outside, None, "above the first line");
 }
 
 /// #19136: a second baseline not below the first leaves no lower run, so the setting does not

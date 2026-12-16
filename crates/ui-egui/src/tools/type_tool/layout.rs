@@ -522,12 +522,13 @@ pub(super) fn doc_point_on_line(l: &TextLayout, aff: &Affine, warp: Option<&Warp
 pub(super) fn hit_at(app: &mut PhotocraftApp, id: LayerId, x: f64, y: f64) -> (usize, usize) {
     let Some((l, aff, text)) = layout(app, id) else { return (0, 0) };
     let (tx, ty) = to_text(&aff, x, y);
-    // Type on a path: the point's place along the path is the position in the (single) line.
-    let text_end = l.line_bounds().map_or(0.0, |bounds| f64::from(bounds[2]));
-    // On the lower half of a closed path (`lowerHalf`) it is a position in the lines after the first.
-    let (tx, ty) = path_warp(app, id, &l)
-        .and_then(|warp| warp.path_hit_near_text(f64::from(tx), f64::from(ty), text_end))
-        .map_or((tx, ty), |(offset, line_y)| l.to_text(offset as f32, line_y.map_or(-1.0, |y| y as f32)));
+    // Type on a path: the point's place along the path is the position in the (single) line, or, with a lower half
+    // of a closed path (`lowerHalf`), in the line the point is on.
+    let (tx, ty) = match path_warp(app, id, &l).and_then(|warp| warp.path_hit_near_text(f64::from(tx), f64::from(ty), &l)) {
+        Some((offset, Some(line))) => return photocraft_text::hit_char_on_line(&l, &text, offset as f32, line),
+        Some((offset, None)) => l.to_text(offset as f32, -1.0),
+        None => (tx, ty),
+    };
     photocraft_text::hit_char(&l, &text, tx, ty)
 }
 
