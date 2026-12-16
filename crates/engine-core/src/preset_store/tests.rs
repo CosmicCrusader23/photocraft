@@ -1102,7 +1102,7 @@ fn a_failed_group_write_changes_nothing_else_until_the_next_sync() {
     s.brush_presets_changed();
     s.sync_preset_store();
     // "Keep" moves to a group that cannot be written, "Drop" is deleted. The group that gains
-    // "Keep" fails first; the source group is not rewritten without it and the other deletion waits.
+    // "Keep" fails; the source group is not rewritten without it, the deletion of "Drop" is saved.
     std::sync::Arc::make_mut(&mut *s.tools.presets).retain(|p| p.name != "Drop");
     for p in std::sync::Arc::make_mut(&mut *s.tools.presets).iter_mut().filter(|p| p.name == "Keep") {
         p.group = "g".repeat(MAX_GROUP_NAME_BYTES + 1);
@@ -1111,9 +1111,10 @@ fn a_failed_group_write_changes_nothing_else_until_the_next_sync() {
     s.sync_preset_store();
     assert_ne!(s.preset_store().unwrap().synced_rev, Some(s.tools.presets_rev), "the failed write leaves the revision pending");
     let (t, _) = session(&dir);
-    for name in ["Keep", "Stay", "Drop"] {
-        assert!(photocraft_paint::presets::find(&t.tools.presets, name).is_some(), "{name}: the old files are all still there");
+    for name in ["Keep", "Stay"] {
+        assert!(photocraft_paint::presets::find(&t.tools.presets, name).is_some(), "{name}: the old files are still there");
     }
+    assert!(photocraft_paint::presets::find(&t.tools.presets, "Drop").is_none(), "the deletion doesn't wait for the failing group");
     // Once the move can be written, the next sync finishes everything.
     for p in std::sync::Arc::make_mut(&mut *s.tools.presets).iter_mut().filter(|p| p.name == "Keep") {
         p.group = "New".into();
@@ -1124,7 +1125,7 @@ fn a_failed_group_write_changes_nothing_else_until_the_next_sync() {
     assert!(w.is_empty(), "{w:?}");
     assert_eq!(photocraft_paint::presets::find(&t.tools.presets, "Keep").map(|p| p.group.clone()), Some("New".into()));
     assert!(photocraft_paint::presets::find(&t.tools.presets, "Stay").is_some());
-    assert!(photocraft_paint::presets::find(&t.tools.presets, "Drop").is_none(), "the deferred deletion happened");
+    assert!(photocraft_paint::presets::find(&t.tools.presets, "Drop").is_none());
 }
 
 /// A symlink planted among the presets must not carry a managed write to its target: the

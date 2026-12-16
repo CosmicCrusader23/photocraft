@@ -1024,7 +1024,6 @@ impl PresetStore {
             !gains
         });
         let mut unwritten = Unwritten::new(&self.groups, presets, &order, &files);
-        let mut failed = false;
         let mut full = false;
         let mut pending = false;
         // Groups whose file could not be written this time: a file they were loaded from stays.
@@ -1064,7 +1063,6 @@ impl PresetStore {
                         }
                     }
                     Err(e) => {
-                        failed = true;
                         full |= e.starts_with(STORE_FULL);
                         pending = true;
                         unsaved.insert(group);
@@ -1077,10 +1075,10 @@ impl PresetStore {
             }
             writes = again;
         }
-        // Groups that are gone, unless a write failed above or one of their presets moved to a group
-        // that isn't written. When a write failed because the store is full, the groups whose presets
-        // were all deleted (none moved elsewhere) are still removed: that is what frees the space the
-        // pending write needs. A group stays while a preset not written yet still points to one of its
+        // Groups that are gone, unless one of their presets moved to a group that isn't written. A
+        // failed write elsewhere doesn't keep them: deleting a group only drops presets nothing
+        // pending needs. When the store is full, the removal is what frees the space the pending
+        // write needs, and a group stays while a preset not written yet still points to one of its
         // tips. A file whose presets moved to a group that failed to save (a renamed built-in group,
         // #17654) is kept with its tips, and the next sync tries again.
         let (kept, pending_tips) =
@@ -1090,8 +1088,8 @@ impl PresetStore {
             if g.presets.iter().any(|p| unwritten.holds_name(&p.name)) {
                 pending = true;
             }
-            let removable = if failed {
-                full && !g.presets.iter().any(|p| kept.contains(&p.name.to_ascii_lowercase())) && !g.tips.iter().any(|t| pending_tips.contains(t))
+            let removable = if full {
+                !g.presets.iter().any(|p| kept.contains(&p.name.to_ascii_lowercase())) && !g.tips.iter().any(|t| pending_tips.contains(t))
             } else {
                 !g.presets.iter().any(|p| unwritten.holds_name(&p.name))
             };
