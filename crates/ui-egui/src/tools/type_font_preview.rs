@@ -1,8 +1,9 @@
-//! Live canvas preview for hovered fonts in the Type tool's font picker (#2315).
+//! Live canvas preview for hovered fonts in the Type tool's font picker (#2315), and for the face
+//! a Match Font row shows on the selected type layers (#17510).
 //!
 //! Laying a long text out in another family and rasterizing it takes hundreds of milliseconds on a big document, and
 //! sweeping the pointer down the font list hovers a new family every frame or two (#13488). So where background jobs
-//! run (the desktop app), a worker renders the hovered family's copy of the layer, one render at a time, and the
+//! run (the desktop app), a worker renders the hovered family's copy of the layers, one render at a time, and the
 //! newest family wins: while a render computes, the canvas keeps the last result it has (or the document), and the
 //! render that starts when it lands is for the family hovered then, not for every row passed on the way. Without
 //! background jobs (tests, scripts, the web build) the preview renders on the UI thread when the canvas asks for it.
@@ -17,20 +18,24 @@ use photocraft_color::PixelFormat;
 use photocraft_doc::{DocId, Document, LayerContent, LayerId, TextLayer};
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 
 const TAG: u64 = 1 << 60;
 
-/// The live preview of a hovered family: the layer as it would look in that family.
+/// The live preview of a hovered family: the layers as they would look in that family.
 pub struct TypeFontPreview {
     document: DocId,
     revision: u64,
-    layer: LayerId,
+    /// The previewed type layers: the font picker's one, or Match Font's selected ones.
+    layers: Vec<LayerId>,
+    /// Characters of the one layer (the font picker's selection); `None`: the whole text.
     range: Option<[usize; 2]>,
     /// The family hovered now (`None`: the preview ended), and its key.
     family: Option<String>,
+    /// The character keys the preview applies: the family, and for Match Font also its style.
+    props: Value,
     key: u64,
     /// Counts the hovers of this target: a pointer that leaves a family and comes back is a new attempt.
     attempt: u64,
@@ -50,13 +55,13 @@ pub struct TypeFontPreview {
     spawned: usize,
 }
 
-/// A background render: the key of the family it draws and the hover attempt that started it, the styled layer it
-/// draws, and where its pixels arrive.
+/// A background render: the key of the family it draws and the hover attempt that started it, the styled layers it
+/// draws, and where their pixels arrive, in the layers' order.
 struct Running {
     key: u64,
     attempt: u64,
-    layer: TextLayer,
-    rx: Receiver<Option<Surface>>,
+    layers: Vec<(LayerId, TextLayer)>,
+    rx: Receiver<Option<Vec<Surface>>>,
     /// Set by the worker once its result is sent, so the canvas version changes and the canvas takes it.
     done: Arc<AtomicBool>,
 }
@@ -183,10 +188,13 @@ fn family_key(family: &str) -> String {
     family.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// The preview's text layer in document `idx`, with the hovered family set on the previewed characters, and the
-/// document's resolution and pixel format for rendering it. `None` when the family isn't installed yet or the layer
+/// The type layers a preview renders, each with its id.
+type StyledLayers = Vec<(LayerId, TextLayer)>;
+
+/// The preview's text layers in document `idx`, with the hovered family set on the previewed characters, and the
+/// document's resolution and pixel format for rendering them. `None` when the family isn't installed yet or a layer
 /// is no text layer.
-fn styled(app: &PhotocraftApp, idx: usize) -> Option<(TextLayer, f32, PixelFormat)> {
+fn styled(app: &PhotocraftApp, idx: usize) -> Option<(StyledLayers, f32, PixelFormat)> {
     let p = app.type_font_preview.as_ref()?;
     let family = p.family.as_deref()?;
     // While the engine is busy the family counts: the layout waits for the engine anyway.
@@ -194,36 +202,40 @@ fn styled(app: &PhotocraftApp, idx: usize) -> Option<(TextLayer, f32, PixelForma
         return None;
     }
     let st = app.session.documents().get(idx)?;
-    let LayerContent::Text(t) = &st.doc.layer(p.layer)?.content else { return None };
-    let mut t = t.clone();
-    let params = json!({"font": family});
-    let (start, end) = p.range.map_or((0, t.text.len()), |[a, b]| (photocraft_text::byte_index(&t.text, a), photocraft_text::byte_index(&t.text, b)));
-    photocraft_engine::type_cmds::style_range(&mut t, start, end, &|style| {
-        photocraft_engine::type_cmds::apply_char_props(style, &params);
-    });
-    Some((t, st.doc.resolution_dpi, st.doc.pixel_format()))
+    let mut layers = Vec::with_capacity(p.layers.len());
+    for &id in &p.layers {
+        let LayerContent::Text(t) = &st.doc.layer(id)?.content else { return None };
+        let mut t = t.clone();
+        let (start, end) = p.range.map_or((0, t.text.len()), |[a, b]| (photocraft_text::byte_index(&t.text, a), photocraft_text::byte_index(&t.text, b)));
+        photocraft_engine::type_cmds::style_range(&mut t, start, end, &|style| {
+            photocraft_engine::type_cmds::apply_char_props(style, &p.props);
+        });
+        layers.push((id, t));
+    }
+    Some((layers, st.doc.resolution_dpi, st.doc.pixel_format()))
 }
 
 /// Renders the hovered family on the UI thread and shows it.
 fn render_here(app: &mut PhotocraftApp, idx: usize) {
-    let Some((mut t, dpi, format)) = styled(app, idx) else { return };
-    photocraft_engine::type_cmds::refresh_at(dpi, format, &mut t);
+    let Some((mut layers, dpi, format)) = styled(app, idx) else { return };
+    for (_, t) in &mut layers {
+        photocraft_engine::type_cmds::refresh_at(dpi, format, t);
+    }
     let Some(key) = app.type_font_preview.as_ref().map(|p| p.key) else { return };
-    publish(app, idx, key, t);
+    publish(app, idx, key, layers);
 }
 
-/// Shows the session document with the preview's layer replaced by `t`, a render of the family with `key`.
-fn publish(app: &mut PhotocraftApp, idx: usize, key: u64, t: TextLayer) {
-    let Some(p) = app.type_font_preview.as_ref() else { return };
-    let layer = p.layer;
+/// Shows the session document with the preview's layers replaced by `layers`, a render of the family with `key`.
+fn publish(app: &mut PhotocraftApp, idx: usize, key: u64, layers: Vec<(LayerId, TextLayer)>) {
     let Some(st) = app.session.documents().get(idx) else { return };
     let mut doc = (*st.doc).clone();
-    {
+    let mut area = Rect::EMPTY;
+    for (layer, t) in layers {
         let Some(l) = doc.layer_mut(layer) else { return };
         let LayerContent::Text(text) = &mut l.content else { return };
         *text = t;
+        area = area.union(&doc.layer(layer).and_then(|l| l.surface()).map_or(Rect::EMPTY, |surface| surface.tile_bounds()));
     }
-    let area = doc.layer(layer).and_then(|l| l.surface()).map_or(Rect::EMPTY, |surface| surface.tile_bounds());
     let shown = Arc::new(photocraft_engine::mode_cmds::display_document(&doc).unwrap_or(doc));
     let Some(p) = app.type_font_preview.as_mut() else { return };
     if p.areas.len() >= 128 {
@@ -244,7 +256,7 @@ fn poll(app: &mut PhotocraftApp) {
         Err(TryRecvError::Empty) => return,
     };
     let Some(done) = p.running.take() else { return };
-    let Some(surface) = result else {
+    let Some(surfaces) = result else {
         // A failure holds back retries only for the hover that started it: a pointer that left the family and came
         // back before the failure landed tries it again.
         if done.attempt == p.attempt {
@@ -257,10 +269,12 @@ fn poll(app: &mut PhotocraftApp) {
         return;
     }
     let Some(idx) = app.session.documents().iter().position(|st| st.doc.id == p.document && st.revision == p.revision) else { return };
-    let mut t = done.layer;
-    t.cache = Some(surface);
-    t.cache_from_file = Some(false);
-    publish(app, idx, done.key, t);
+    let mut layers = done.layers;
+    for ((_, t), surface) in layers.iter_mut().zip(surfaces) {
+        t.cache = Some(surface);
+        t.cache_from_file = Some(false);
+    }
+    publish(app, idx, done.key, layers);
 }
 
 /// Starts a background render of the hovered family if none runs (a stale one included) and it isn't shown already.
@@ -274,8 +288,8 @@ fn spawn_if_idle(app: &mut PhotocraftApp, idx: usize) {
     if p.running.is_some() || p.failed == Some(key) || p.shown.as_ref().is_some_and(|(k, _)| *k == key) {
         return;
     }
-    let Some((t, dpi, format)) = styled(app, idx) else { return };
-    let running = spawn(key, attempt, t, dpi, format, app.ctx().clone());
+    let Some((layers, dpi, format)) = styled(app, idx) else { return };
+    let running = spawn(key, attempt, layers, dpi, format, app.ctx().clone());
     if let Some(p) = app.type_font_preview.as_mut() {
         #[cfg(test)]
         {
@@ -288,11 +302,11 @@ fn spawn_if_idle(app: &mut PhotocraftApp, idx: usize) {
     }
 }
 
-/// Starts a worker thread that renders `layer` and sends back its pixels; `None` if no thread could be started.
-fn spawn(key: u64, attempt: u64, layer: TextLayer, dpi: f32, format: PixelFormat, ctx: egui::Context) -> Option<Running> {
+/// Starts a worker thread that renders `layers` and sends back their pixels; `None` if no thread could be started.
+fn spawn(key: u64, attempt: u64, layers: Vec<(LayerId, TextLayer)>, dpi: f32, format: PixelFormat, ctx: egui::Context) -> Option<Running> {
     let (tx, rx) = std::sync::mpsc::channel();
     let done = Arc::new(AtomicBool::new(false));
-    let (worker_layer, worker_done) = (layer.clone(), done.clone());
+    let (worker_layers, worker_done) = (layers.clone(), done.clone());
     #[cfg(test)]
     let gate = tests::GATE.with(|g| g.borrow().clone());
     #[cfg(test)]
@@ -303,7 +317,11 @@ fn spawn(key: u64, attempt: u64, layer: TextLayer, dpi: f32, format: PixelFormat
             #[cfg(test)]
             tests::wait(gate.as_ref());
             // A panic leaves this family unpreviewed; the document stays as it is.
-            let surface = std::panic::catch_unwind(AssertUnwindSafe(|| crate::type_box_preview::render(&worker_layer, dpi, format))).ok();
+            let surface = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                worker_layers.iter().map(|(_, t)| crate::type_box_preview::render(t, dpi, format, 1)).collect::<Option<Vec<Surface>>>()
+            }))
+            .ok()
+            .flatten();
             #[cfg(test)]
             let surface = surface.filter(|_| !fail);
             // The receiver is gone when the preview ended or moved to another layer meanwhile.
@@ -312,7 +330,7 @@ fn spawn(key: u64, attempt: u64, layer: TextLayer, dpi: f32, format: PixelFormat
             ctx.request_repaint();
         })
         .ok()?;
-    Some(Running { key, attempt, layer, rx, done })
+    Some(Running { key, attempt, layers, rx, done })
 }
 
 pub(crate) fn set(app: &mut PhotocraftApp, family: String) {
@@ -335,19 +353,41 @@ pub(crate) fn set(app: &mut PhotocraftApp, family: String) {
         return;
     }
     photocraft_text::served::request(&family);
-    if app.type_font_preview.as_ref().is_some_and(|p| {
-        p.family.as_deref() == Some(family.as_str()) && p.document == st.doc.id && p.revision == st.revision && p.layer == layer && p.range == range
-    }) {
+    let props = json!({"font": family});
+    show(app, vec![layer], range, family, props);
+}
+
+/// Previews the face a Match Font row stands for on `layers` (the selected type layers); `props`
+/// are its character keys (`type_match_font_cmds::Face::props`). The document is not touched.
+pub(crate) fn set_face(app: &mut PhotocraftApp, layers: Vec<LayerId>, family: String, props: Value) {
+    let Some(st) = app.session.active() else {
+        clear(app);
+        return;
+    };
+    if layers.is_empty() || !layers.iter().all(|id| matches!(st.doc.layer(*id).map(|l| &l.content), Some(LayerContent::Text(_)))) {
+        clear(app);
         return;
     }
-    let doc_id = st.doc.id;
-    let revision = st.revision;
-    let original_area = st.doc.layer(layer).and_then(|l| l.surface()).map_or(Rect::EMPTY, |s| s.tile_bounds());
-    let key = preview_key(revision, layer, range, &family);
+    show(app, layers, None, family, props);
+}
+
+fn show(app: &mut PhotocraftApp, layers: Vec<LayerId>, range: Option<[usize; 2]>, family: String, props: Value) {
+    let Some(st) = app.session.active() else {
+        clear(app);
+        return;
+    };
+    let (doc_id, revision) = (st.doc.id, st.revision);
+    let same_target = |p: &TypeFontPreview| p.document == doc_id && p.revision == revision && p.layers == layers && p.range == range;
+    if app.type_font_preview.as_ref().is_some_and(|p| p.family.as_deref() == Some(family.as_str()) && p.props == props && same_target(p)) {
+        return;
+    }
+    let original_area = layers.iter().filter_map(|id| st.doc.layer(*id).and_then(|l| l.surface())).fold(Rect::EMPTY, |all, s| all.union(&s.tile_bounds()));
+    let key = preview_key(revision, &layers, range, &family, &props);
     // Another family of the same text keeps what is rendered and rendering: the canvas shows it until the new
     // family's render lands. A failed family is tried again once the pointer comes back to it.
-    if let Some(p) = app.type_font_preview.as_mut().filter(|p| p.document == doc_id && p.revision == revision && p.layer == layer && p.range == range) {
+    if let Some(p) = app.type_font_preview.as_mut().filter(|p| same_target(p)) {
         p.family = Some(family);
+        p.props = props;
         p.key = key;
         p.attempt = p.attempt.wrapping_add(1);
         p.failed = None;
@@ -358,9 +398,10 @@ pub(crate) fn set(app: &mut PhotocraftApp, family: String) {
     app.type_font_preview = Some(TypeFontPreview {
         document: doc_id,
         revision,
-        layer,
+        layers,
         range,
         family: Some(family),
+        props,
         key,
         attempt: 0,
         shown: None,
@@ -372,6 +413,11 @@ pub(crate) fn set(app: &mut PhotocraftApp, family: String) {
         #[cfg(test)]
         spawned: 0,
     });
+}
+
+/// The family the preview shows now, if any.
+pub(crate) fn shown_family(app: &PhotocraftApp) -> Option<&str> {
+    app.type_font_preview.as_ref().and_then(|p| p.family.as_deref())
 }
 
 /// Ends the preview. A render still computing becomes stale: its result is dropped when it lands, and it keeps the
@@ -404,9 +450,11 @@ pub(crate) fn damage(app: &PhotocraftApp, doc: DocId, revision: u64, before: u64
     Some(area(before)?.union(&area(after)?))
 }
 
-fn preview_key(revision: u64, layer: LayerId, range: Option<[usize; 2]>, family: &str) -> u64 {
+fn preview_key(revision: u64, layers: &[LayerId], range: Option<[usize; 2]>, family: &str, props: &Value) -> u64 {
     let range_key = range.map_or(0, |[start, end]| (start as u64).rotate_left(17) ^ end as u64);
-    let h = family.bytes().fold(revision.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ layer.0 ^ range_key, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+    let layer_key = layers.iter().fold(0u64, |h, id| h.wrapping_mul(0x100_0000_01b3) ^ id.0);
+    let seed = revision.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ layer_key ^ range_key;
+    let h = family.bytes().chain(props.to_string().into_bytes()).fold(seed, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
     // Without the Type Mask preview's tag bit, so clearing it in [`damage`] gives this key back.
     (h & (TAG - 1) & !crate::canvas::TYPE_MASK_PREVIEW) | TAG
 }
