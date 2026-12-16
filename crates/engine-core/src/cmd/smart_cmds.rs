@@ -327,7 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "layer.smartObjects.replaceContents",
             "Replace Contents…",
             SO,
-            r##"{"layer":id?,"path":str} → {layer,instances,warnings} — the new contents fill every instance’s existing frame: its position, rotation and size are kept (as Photoshop’s Replace Contents), so a file of another pixel size doesn’t change the object’s box, a repeated Replace Contents fills that same frame again, and a warp of the contents follows them into their new source space. warnings report an instance whose frame couldn’t be measured (its transform was kept), contents of another shape being stretched to fill the frame, and a smart filter that isn’t applied"##,
+            r##"{"layer":id?,"path":str} → {layer,instances,warnings} — the new contents fill every instance’s existing frame: its position, rotation and size are kept (as Photoshop’s Replace Contents), so a file of another pixel size doesn’t change the object’s box, a repeated Replace Contents fills that same frame again, and a warp of the contents follows them into their new source space. warnings report an instance whose frame couldn’t be measured (its transform was kept), contents of another shape being stretched to fill the frame, a smart filter that isn’t applied, and each instance (named with its id) whose warp from the PSD couldn’t be read, so it is drawn without that warp"##,
             has_smart,
             replace_contents
         ),
@@ -343,24 +343,38 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = path_param("layer.smartObjects.relinkToFile", p)?.to_string();
             set_source(s, p, "Relink to File", false, |_, _| Ok(SmartSource::Linked { path }))
         }),
-        spec!("layer.smartObjects.updateModifiedContent", "Update Modified Content", SO, r##"{"layer":id?}"##, has_linked, |s, p| {
-            let id = layer_param(s, p)?;
-            let warnings = s.edit("Update Modified Smart Object", |doc, _| {
-                let note = contents::unreadable_warp_note(doc, id)?;
-                refresh_or_fail(doc, id)?;
-                Ok(note)
-            })?;
-            Ok(json!({"layer": id.0, "warnings": warnings.into_iter().collect::<Vec<_>>()}))
-        }),
+        spec!(
+            "layer.smartObjects.updateModifiedContent",
+            "Update Modified Content",
+            SO,
+            r##"{"layer":id?} -> {layer, warnings: [str]} (warnings report a layer whose warp from the PSD couldn't be read, so it is drawn without that warp)"##,
+            has_linked,
+            |s, p| {
+                let id = layer_param(s, p)?;
+                let warnings = s.edit("Update Modified Smart Object", |doc, _| {
+                    let note = contents::unreadable_warp_note(doc, id)?;
+                    refresh_or_fail(doc, id)?;
+                    Ok(note)
+                })?;
+                Ok(json!({"layer": id.0, "warnings": warnings.into_iter().collect::<Vec<_>>()}))
+            }
+        ),
         spec!(
             "layer.smartObjects.updateChanged",
             "Update Changed Linked Content",
             &[],
-            "{} — re-render the active document's linked smart objects whose files changed on disk since they were last seen (size or modification time); the desktop app does this by itself every two seconds, as Photoshop does while a document is open. Files seen for the first time are only remembered. One Update Modified Content undo step per file → {updated: [layer ids]}",
+            "{} — re-render the active document's linked smart objects whose files changed on disk since they were last seen (size or modification time); the desktop app does this by itself every two seconds, as Photoshop does while a document is open. Files seen for the first time are only remembered. One Update Modified Content undo step per file → {updated: [layer ids], warnings?: [str]}; warnings is only there when an updated layer's warp from the PSD couldn't be read, so it is drawn without that warp",
             |s| s.active().map(|_| ()).ok_or_else(|| "no document open".into()),
             crate::link_watch::update_changed
         ),
-        spec!("layer.smartObjects.updateAllModifiedContent", "Update All Modified Content", SO, "{}", has_any_smart, |s, _| update_all(s)),
+        spec!(
+            "layer.smartObjects.updateAllModifiedContent",
+            "Update All Modified Content",
+            SO,
+            "{} -> {updated: [layer ids], warnings: [str]} (warnings report each updated layer whose warp from the PSD couldn't be read, so it is drawn without that warp)",
+            has_any_smart,
+            |s, _| update_all(s)
+        ),
         spec!(
             "layer.smartObjects.convertToLayers",
             "Convert to Layers",

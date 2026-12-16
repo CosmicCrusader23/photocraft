@@ -962,6 +962,10 @@ fn a_linked_copy_with_an_unreadable_psd_warp_is_reported_on_open_and_replace() {
         s2.active().unwrap().doc.walk().into_iter().filter(|(_, _, l)| matches!(l.content, LayerContent::Smart(_))).map(|(_, _, l)| l.id.0).collect();
     assert_eq!(ids.len(), 3, "every instance comes back as a smart object");
     assert_eq!(folds.len(), 2, "both copies keep their name");
+    for id in &folds {
+        let tag = format!("(id {id})");
+        assert_eq!(on_open.iter().filter(|w| w.contains(&tag)).count(), 1, "copy {id} is named in its own line on open: {opened:?}");
+    }
     let design = dir.join("design.png");
     let png = Document::with_background(
         "d",
