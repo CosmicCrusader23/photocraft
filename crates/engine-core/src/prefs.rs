@@ -136,6 +136,7 @@ choice!(LineStyle { Lines = "lines", Dashed = "dashedLines", Dots = "dots" } def
 choice!(TextEngine { Modern = "modern", EastAsian = "eastAsian", WorldReady = "worldReady" } default WorldReady);
 choice!(FontPreview { Off = "off", Small = "small", Medium = "medium", Large = "large", ExtraLarge = "extraLarge", Huge = "huge" } default Medium);
 choice!(RawDepth { Eight = "8", Sixteen = "16" } default Sixteen);
+choice!(RawResolutionUnit { PixelsPerInch = "in", PixelsPerCentimeter = "cm" } default PixelsPerInch);
 choice!(RawSharpen { None = "none", Screen = "screen", Glossy = "glossy", Matte = "matte" } default None);
 choice!(RawSharpenAmount { Low = "low", Standard = "standard", High = "high" } default Standard);
 choice!(
@@ -1292,6 +1293,11 @@ pub struct TypePrefs {
     pub set_default_font_size_automatically: bool,
     pub smart_quotes: bool,
     pub missing_glyph_protection: bool,
+    /// Font menus list families by their English names. Off by default, as in the reference application: a font
+    /// that names itself in the interface language (a Korean font in a Korean interface) is listed by that name
+    /// (#10321). A `true` stored in a file written before this default changed cannot be told from the old default,
+    /// so it is reset as well, even when it was an explicit choice: such files load with the new default
+    /// (`SavedPrefs::migrate`, `parse_prefs_json`).
     pub show_font_names_in_english: bool,
     pub use_esc_to_commit: bool,
     pub text_engine: TextEngine,
@@ -1312,7 +1318,7 @@ impl Default for TypePrefs {
             set_default_font_size_automatically: true,
             smart_quotes: true,
             missing_glyph_protection: true,
-            show_font_names_in_english: true,
+            show_font_names_in_english: false,
             use_esc_to_commit: true,
             text_engine: TextEngine::WorldReady,
             font_preview: FontPreview::Medium,
@@ -1360,10 +1366,12 @@ pub struct RawDefaults {
     pub workflow_presets: Vec<RawWorkflowPreset>,
     pub color_space: RawColorSpace,
     pub bit_depth: RawDepth,
-    /// The pixels per inch a developed raw opens at: a whole number within [`Self::RESOLUTION`].
+    /// The resolution a developed raw opens at, in the selected unit: a whole number within [`Self::RESOLUTION`].
     /// A saved value outside it loads as the nearest one, a saved fraction rounded (#17773).
     #[serde(deserialize_with = "raw_resolution")]
     pub resolution: u32,
+    #[serde(default)]
+    pub resolution_unit: RawResolutionUnit,
     pub sharpen_for: RawSharpen,
     pub sharpen_amount: RawSharpenAmount,
     pub open_as_smart_object: bool,
@@ -1523,6 +1531,7 @@ impl Default for RawDefaults {
             color_space: RawColorSpace::default(),
             bit_depth: RawDepth::Sixteen,
             resolution: 300,
+            resolution_unit: RawResolutionUnit::default(),
             sharpen_for: RawSharpen::None,
             sharpen_amount: RawSharpenAmount::Standard,
             open_as_smart_object: false,
@@ -1547,6 +1556,9 @@ pub struct RawWorkflowPreset {
     pub bit_depth: RawDepth,
     #[serde(deserialize_with = "raw_resolution")]
     pub resolution: u32,
+    /// The unit for `resolution`; legacy presets stored the same number as pixels per inch.
+    #[serde(default)]
+    pub resolution_unit: RawResolutionUnit,
     pub sharpen_for: RawSharpen,
     pub sharpen_amount: RawSharpenAmount,
     pub open_as_smart_object: bool,
@@ -1560,6 +1572,7 @@ impl Default for RawWorkflowPreset {
             color_space: d.color_space,
             bit_depth: d.bit_depth,
             resolution: d.resolution,
+            resolution_unit: d.resolution_unit,
             sharpen_for: d.sharpen_for,
             sharpen_amount: d.sharpen_amount,
             open_as_smart_object: d.open_as_smart_object,
@@ -2141,8 +2154,15 @@ impl Preferences {
             return Ok(());
         }
         let value = match (path.strip_prefix("shortcuts."), &value) {
-            // Normalise shortcut spelling so conflicts compare equal.
-            (Some(_), Value::String(s)) if !s.is_empty() => Value::String(normalize_shortcut(s).ok_or_else(|| format!("`{s}` is not a valid shortcut"))?),
+            // Normalise shortcut spelling so conflicts compare equal. The map takes the entry
+            // directly: a batch of thousands of bindings must not serialise and parse the whole
+            // preferences for each (`keyboardShortcuts.set`).
+            (Some(id), Value::String(s)) if !s.is_empty() => {
+                let normalized = normalize_shortcut(s).ok_or_else(|| format!("`{s}` is not a valid shortcut"))?;
+                check_value(path, &Value::String(normalized.clone()))?;
+                self.shortcuts.insert(id.to_string(), normalized);
+                return Ok(());
+            }
             (Some(_), Value::Null) => {
                 // null = back to the default.
                 self.shortcuts.remove(&theme_ids::command_id(&path["shortcuts.".len()..]));

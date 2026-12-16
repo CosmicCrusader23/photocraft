@@ -543,6 +543,7 @@ pub struct PhotocraftApp {
     pub(crate) vanishing_committing: Vec<vp_ui::VpCommitting>,
     /// The Layer Style, Select and Mask and parameter dialogs' open targets, one field per family,
     /// keyed by the dialog.
+    pub(crate) opened_on_satin: bool,
     pub(crate) layer_style_target: Option<(craft::ui::dialog::DialogId, DocId, photocraft_doc::LayerId)>,
     /// The open Layer Style dialog's loaded instances, each with the snapshot it was loaded with.
     pub(crate) layer_style_loaded: Vec<(craft::imaging::layer_style::EffectId, String)>,
@@ -712,9 +713,9 @@ pub struct PhotocraftApp {
     /// Pen paths finished, which Undo back to their finish gives back to the Pen
     /// (`vector_ui::pen_resume_on_undo`).
     pub(crate) finished_pens: Vec<vector_ui::FinishedPen>,
-    /// Type tool layout cache: the layouts of one document revision, ((doc, revision), layer id -> layout). The hit test
-    /// and the claimed regions of an open edit visit every type layer each frame, so one entry would lay them all out
-    /// again every frame (#5400).
+    /// Type tool layout cache: the layouts of one document revision and shared font generation,
+    /// ((doc, revision, font generation), layer id -> layout). The hit test and the claimed regions of an open edit visit
+    /// every type layer each frame, so one entry would lay them all out again every frame (#5400).
     pub(crate) type_layout: Option<TypeLayouts>,
     /// The path a Type tool click on a path would place its text on, shown before the click
     /// (`type_path_placement`).
@@ -1032,6 +1033,8 @@ mod customize_toolbar_show_toggles_tests;
 #[cfg(test)]
 mod eyedropper_shift_sampler_tests;
 #[cfg(test)]
+mod home_recent_count_tests;
+#[cfg(test)]
 mod home_recent_gate_tests;
 #[cfg(test)]
 mod layers_panel_nodes;
@@ -1069,6 +1072,8 @@ mod pixel_aspect_tests;
 mod edit_paste_no_document_tests;
 #[cfg(test)]
 mod paste_shortcut_copied_files_tests;
+#[cfg(test)]
+mod transform_blend_tests;
 #[cfg(test)]
 mod transform_clip_tests;
 #[cfg(test)]
@@ -1192,6 +1197,9 @@ mod blur_pins_tests;
 mod blur_pins_click_tests;
 
 #[cfg(test)]
+mod blur_pins_move_controls_tests;
+
+#[cfg(test)]
 mod filter_preview_locator_tests;
 
 #[cfg(test)]
@@ -1245,6 +1253,9 @@ mod options_bar_mode_wheel_tests;
 
 #[cfg(test)]
 mod options_bar_preset_picker_tests;
+
+#[cfg(test)]
+mod options_bar_preset_picker_resize_tests;
 
 #[cfg(test)]
 mod type_options_style_wheel_tests;
