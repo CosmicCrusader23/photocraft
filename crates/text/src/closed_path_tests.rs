@@ -237,7 +237,7 @@ fn lower_half_puts_the_lines_after_the_first_upright_opposite_the_start() {
         let q = at(frame(&on, cx, 24.0), cx, 24.0);
         assert!((p.0 - q.0).hypot(p.1 - q.1) < 1e-9, "{p:?} {q:?}");
     }
-    let top = on.apply(0.0, 8.0);
+    let top = on.apply_on_line(0.0, 8.0, 24.0);
     assert!(top.1 > 60.0 && top.1 < base.1, "the second line's top points into the ellipse: {top:?}");
 
     // An open path, or a single line, is laid out as before.
@@ -254,4 +254,49 @@ fn lower_half_puts_the_lines_after_the_first_upright_opposite_the_start() {
     let lower = at(frame(&ranged, 15.0, 24.0), 15.0, 24.0);
     assert!((lower.0 - (200.0 - upper.0)).abs() < 1.0 && (lower.1 - (120.0 - upper.1)).abs() < 1.0, "{upper:?} {lower:?}");
     assert_eq!(ranged.place_glyph_at(70.0, 24.0), Placement::Hidden, "past the range end");
+}
+
+/// #19136: at ordinary leading the lines' boxes overlap, yet a caret, a selection or an underline of
+/// each line stays on that line's run, and a click on the lower run lands in the lower lines.
+#[test]
+fn lower_half_marks_follow_their_line_when_the_boxes_overlap() {
+    let line = |baseline: f32| crate::layout::LineInfo { range: 0..0, baseline, x0: -30.0, x1: 30.0, ascent: 20.0, descent: 6.0, paragraph: 0 };
+    let layout = crate::TextLayout { lines: vec![line(0.0), line(24.0)], ..Default::default() };
+    let mut path = ellipse();
+    path.closed = true;
+    let shape = TextShape::Path { path, start: 0.0, end: None, flip: false, lower_half: true };
+    let w = Warp::on_path_for_layout(&shape, &layout).unwrap();
+    // The first line's bottom (y 6) and the second line's top (y 4) cross, but each stays on its own run.
+    let (first_bottom, first_top) = (w.apply_on_line(0.0, 6.0, 0.0), w.apply_on_line(0.0, -20.0, 0.0));
+    let (second_top, second_bottom) = (w.apply_on_line(0.0, 4.0, 24.0), w.apply_on_line(0.0, 30.0, 24.0));
+    assert!(first_bottom.1 < 60.0 && first_top.1 < 60.0, "the first line is on the upper run: {first_bottom:?} {first_top:?}");
+    assert!(second_top.1 > 60.0 && second_bottom.1 > 60.0, "the second line is on the lower run: {second_top:?} {second_bottom:?}");
+    // A click on the lower lines (10 px above their baseline) lands at the same x and line there.
+    for cx in [-20.0, 10.0] {
+        let p = w.apply_on_line(cx, 14.0, 24.0);
+        let (offset, line_y) = w.path_hit_near_text(p.0, p.1, 30.0).unwrap();
+        assert!((offset - cx).abs() < 1.0, "x {cx}: {offset}");
+        assert!(line_y.is_some_and(|y| (y - 14.0).abs() < 1.0), "x {cx}: {line_y:?}");
+    }
+    let (_, outside) = w.path_hit_near_text(100.0, -10.0, 30.0).unwrap();
+    assert_eq!(outside, None, "above the first line");
+}
+
+/// #19136: a second baseline not below the first leaves no lower run, so the setting does not
+/// narrow the first line's window and hide glyphs of the other lines.
+#[test]
+fn lower_half_without_a_lower_baseline_changes_nothing() {
+    let line = |baseline: f32, x0: f32, x1: f32| crate::layout::LineInfo { range: 0..0, baseline, x0, x1, ascent: 16.0, descent: 4.0, paragraph: 0 };
+    let layout = crate::TextLayout { lines: vec![line(0.0, -10.0, 10.0), line(0.0, -40.0, 40.0)], ..Default::default() };
+    let shape = |lower_half| {
+        let mut path = ellipse();
+        path.closed = true;
+        TextShape::Path { path, start: 0.0, end: None, flip: false, lower_half }
+    };
+    let on = Warp::on_path_for_layout(&shape(true), &layout).unwrap();
+    let off = Warp::on_path_for_layout(&shape(false), &layout).unwrap();
+    for cx in [-35.0, 0.0, 35.0] {
+        assert_eq!(on.place_glyph_at(cx, 0.0), off.place_glyph_at(cx, 0.0), "cx {cx}");
+        assert!(matches!(on.place_glyph_at(cx, 0.0), Placement::Frame(_)), "cx {cx}");
+    }
 }

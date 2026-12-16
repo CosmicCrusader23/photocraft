@@ -510,7 +510,11 @@ impl Ex<'_> {
             self.warnings.push(format!("layer \"{}\": area type is saved as paragraph text over its path's bounds (PSD area type is not written yet)", l.name));
         }
         // PSD has no setting for it (#19136): the lines after the first reopen on the path's upper run.
-        if matches!(&t.shape, photocraft_doc::text::TextShape::Path { path, lower_half: true, .. } if path.closed) {
+        // Only horizontal text with a second line has lines on the lower half to lose.
+        if matches!(&t.shape, photocraft_doc::text::TextShape::Path { path, lower_half: true, .. } if path.closed)
+            && t.orientation != photocraft_doc::text::Orientation::Vertical
+            && t.text.contains(['\n', '\r'])
+        {
             self.warnings.push(format!(
                 "layer \"{}\": path text with its lower lines on the lower half is saved as ordinary path text (PSD has no such setting)",
                 l.name

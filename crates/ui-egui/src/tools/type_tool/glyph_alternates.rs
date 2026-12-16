@@ -17,7 +17,7 @@ use craft::ui::runtime::focus::Initial;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use photocraft_doc::text::{CharStyle, FontFeature};
 
-use super::layout::{doc_point, layout, path_warp};
+use super::layout::{doc_point_on_line, layout, path_warp};
 use super::{LayerId, PhotocraftApp, text_layer};
 
 /// How long the pointer's selection stays before the flyout shows, in seconds: the reference application shows it
@@ -125,7 +125,7 @@ fn below_character(app: &mut PhotocraftApp, view: &craft::behavior::CanvasView, 
     let line = l.lines.get(cluster.line)?;
     // Type on a path: the point bends along the path, as the caret and selection do.
     let warp = path_warp(app, id, &l);
-    let p = doc_point(&l, &aff, warp.as_ref(), cluster.x + cluster.advance / 2.0, line.baseline + line.descent);
+    let p = doc_point_on_line(&l, &aff, warp.as_ref(), cluster.x + cluster.advance / 2.0, line.baseline + line.descent, line.baseline);
     Some(view.to_screen(craft::behavior::kurbo::Point::new(p.x, p.y)))
 }
 

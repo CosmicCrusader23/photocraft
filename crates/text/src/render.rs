@@ -181,6 +181,9 @@ struct WarpSink<'a, S: LineSink> {
     inner: &'a mut S,
     warp: &'a Warp,
     post: Xform,
+    /// The baseline of the line the lines belong to, when it is not their own y (a decoration
+    /// shifted off its line): path text on two runs places them by it.
+    baseline: Option<f64>,
 }
 
 impl<S: LineSink> LineSink for WarpSink<'_, S> {
@@ -188,7 +191,8 @@ impl<S: LineSink> LineSink for WarpSink<'_, S> {
         let len = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
         let n = ((len / self.warp.max_segment()).ceil() as usize).clamp(1, 256);
         let map = |t: f64| {
-            let (x, y) = self.warp.apply(p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+            let (x, y) = (p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+            let (x, y) = self.baseline.map_or_else(|| self.warp.apply(x, y), |baseline| self.warp.apply_on_line(x, y, baseline));
             self.post.apply(x, y)
         };
         let mut a = map(0.0);
@@ -310,7 +314,9 @@ fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only: 
                     let Some((x0, x1)) = w.clip_decoration(d.x0 as f64, d.x1 as f64) else { continue };
                     (x0, d.y0 as f64, x1, d.y1 as f64)
                 };
-                let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform };
+                // Its line's own baseline, not where the decoration sits after baseline shift.
+                let baseline = (!layout.vertical).then(|| f64::from((d.y0 + d.y1) / 2.0 + layout.run_shift(d.style as usize)));
+                let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform, baseline };
                 rect_to(&mut ws, &Xform::IDENTITY, x0, y0, x1, y1);
             }
             None => rect_to(sink, transform, d.x0 as f64, d.y0 as f64, d.x1 as f64, d.y1 as f64),
@@ -459,7 +465,7 @@ fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bo
     let settings = settings();
     match bend {
         Some(w) => {
-            let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform };
+            let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform, baseline: None };
             draw_glyph(&outline, settings, bold.as_ref(), &mut Pen::new(&mut ws, glyph));
         }
         None => draw_glyph(&outline, settings, bold.as_ref(), &mut Pen::new(&mut *sink, transform.mul(&glyph))),
@@ -505,7 +511,7 @@ fn draw_outline(
 ) {
     match bend {
         Some(w) => {
-            let mut ws = WarpSink { inner: sink, warp: w, post: *transform };
+            let mut ws = WarpSink { inner: sink, warp: w, post: *transform, baseline: None };
             let mut pen = Pen::new(&mut ws, local);
             if outline.draw(settings, &mut pen).is_ok() {
                 skrifa::outline::OutlinePen::close(&mut pen);
@@ -549,7 +555,7 @@ fn shape_into(
         Shape::Box(b) => {
             let (x0, y0, x1, y1) = (f64::from(b.x_min), f64::from(b.y_min), f64::from(b.x_max), f64::from(b.y_max));
             match bend {
-                Some(w) => rect_to(&mut WarpSink { inner: sink, warp: w, post: *transform }, &local, x0, y0, x1, y1),
+                Some(w) => rect_to(&mut WarpSink { inner: sink, warp: w, post: *transform, baseline: None }, &local, x0, y0, x1, y1),
                 None => rect_to(sink, &transform.mul(&local), x0, y0, x1, y1),
             }
         }

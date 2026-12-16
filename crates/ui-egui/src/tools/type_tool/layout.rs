@@ -498,10 +498,18 @@ pub(super) fn path_warp(app: &PhotocraftApp, id: LayerId, l: &TextLayout) -> Opt
 /// A line-space point (along the line, across it) in document space: the line turns to text space, bends along the
 /// path when there is one, and the layer's transform places it.
 pub(super) fn doc_point(l: &TextLayout, aff: &Affine, warp: Option<&Warp>, x: f32, y: f32) -> Point {
+    doc_point_on_line(l, aff, warp, x, y, y)
+}
+
+/// [`doc_point`] for a point of the line whose baseline is at `baseline` (line space), which may differ from `y`: a
+/// caret or a selection reaching up or down into the next line's box stays on its own line's half of the path.
+pub(super) fn doc_point_on_line(l: &TextLayout, aff: &Affine, warp: Option<&Warp>, x: f32, y: f32, baseline: f32) -> Point {
     let (tx, ty) = l.to_text(x, y);
+    // Only horizontal type has a lower half; the baseline is its text-space y.
+    let text_baseline = if l.vertical { ty } else { baseline };
     let (tx, ty) = match warp {
         Some(w) => {
-            let (wx, wy) = w.apply(f64::from(tx), f64::from(ty));
+            let (wx, wy) = w.apply_on_line(f64::from(tx), f64::from(ty), f64::from(text_baseline));
             (wx as f32, wy as f32)
         }
         None => (tx, ty),
@@ -516,9 +524,10 @@ pub(super) fn hit_at(app: &mut PhotocraftApp, id: LayerId, x: f64, y: f64) -> (u
     let (tx, ty) = to_text(&aff, x, y);
     // Type on a path: the point's place along the path is the position in the (single) line.
     let text_end = l.line_bounds().map_or(0.0, |bounds| f64::from(bounds[2]));
+    // On the lower half of a closed path (`lowerHalf`) it is a position in the lines after the first.
     let (tx, ty) = path_warp(app, id, &l)
-        .and_then(|warp| warp.path_text_x_near_text(f64::from(tx), f64::from(ty), text_end))
-        .map_or((tx, ty), |offset| l.to_text(offset as f32, -1.0));
+        .and_then(|warp| warp.path_hit_near_text(f64::from(tx), f64::from(ty), text_end))
+        .map_or((tx, ty), |(offset, line_y)| l.to_text(offset as f32, line_y.map_or(-1.0, |y| y as f32)));
     photocraft_text::hit_char(&l, &text, tx, ty)
 }
 

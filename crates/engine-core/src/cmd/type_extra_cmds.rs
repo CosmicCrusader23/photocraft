@@ -582,6 +582,7 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("the type layer's position is locked".into()));
     }
     with_text(s, p, "Set Path Placement", |t, _| {
+        let vertical = t.orientation == photocraft_doc::text::Orientation::Vertical;
         let TextShape::Path { path, start: current_start, end: current_end, flip: current_flip, lower_half: current_lower_half } = &mut t.shape else {
             return Err(EngineError::Other("the type layer is not path text".into()));
         };
@@ -638,7 +639,12 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(lower_half) = lower_half {
             *current_lower_half = lower_half;
         }
-        Ok(json!({"start": *current_start, "end": *current_end, "flip": *current_flip, "lowerHalf": *current_lower_half}))
+        let mut result = json!({"start": *current_start, "end": *current_end, "flip": *current_flip, "lowerHalf": *current_lower_half});
+        if *current_lower_half && vertical {
+            // Kept in the layer, but the lines after the first stay on the first line's run until the type is horizontal.
+            result["note"] = json!("lowerHalf is saved but has no effect on vertical type");
+        }
+        Ok(result)
     })
 }
 
@@ -1283,7 +1289,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "type.setPathPlacement",
             "Set Path Placement",
             &[],
-            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?,"lowerHalf":bool? (on a closed path, the lines after the first run upright along the half opposite the start)}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
+            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?,"lowerHalf":bool? (on a closed path of horizontal type, the lines after the first run upright along the half opposite the start; the result carries a note when it is set on vertical type, where it has no effect)}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
             is_path_placement_text,
             set_path_placement
         ),

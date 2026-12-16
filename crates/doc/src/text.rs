@@ -280,7 +280,8 @@ pub enum TextShape {
         /// On a closed path, the lines after the first run along the half of the path opposite
         /// `start`, the other way round and with their tops toward the other side of the path,
         /// so they read upright where the first line would read upside down (#19136). Each line
-        /// keeps its paragraph alignment around that opposite point. No effect on an open path.
+        /// keeps its paragraph alignment around that opposite point. No effect on an open path, on
+        /// vertical type or on a single line.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lower_half: bool,
     },

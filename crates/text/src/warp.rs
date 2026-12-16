@@ -132,25 +132,26 @@ impl Warp {
     /// any shape but path text, or a path without length.
     pub fn on_path_for_layout(shape: &TextShape, layout: &TextLayout) -> Option<Warp> {
         let lower_half = matches!(shape, TextShape::Path { path, lower_half: true, .. } if path.closed) && !layout.vertical;
-        let split = layout.lines.split_first().filter(|(_, rest)| lower_half && !rest.is_empty());
         let left = |lines: &[LineInfo]| lines.iter().map(|l| f64::from(l.x0)).filter(|x| x.is_finite()).reduce(f64::min);
-        let text_start = match split {
+        let right = |lines: &[LineInfo]| lines.iter().map(|l| f64::from(l.x1)).filter(|x| x.is_finite()).reduce(f64::max);
+        // The lines after the first need a second baseline below the first to go on a run of their own.
+        let lower = layout.lines.split_first().filter(|_| lower_half).and_then(|(first, rest)| {
+            let (upper, lower) = (f64::from(first.baseline), f64::from(rest.first()?.baseline));
+            // Halfway between the first two baselines: a glyph, a caret or a decoration belongs to
+            // the line whose baseline is nearer, whatever its own height (boxes of lines at
+            // ordinary leading overlap, so no y between them clears both).
+            let run =
+                LowerRun { split: (upper + lower) / 2.0, shift: upper - lower, text_start: left(rest).unwrap_or(0.0), text_end: right(rest).unwrap_or(0.0) };
+            (upper.is_finite() && lower.is_finite() && lower > upper).then_some((first, run))
+        });
+        let text_start = match &lower {
             // The first line has the upper half to itself.
             Some((first, _)) => left(std::slice::from_ref(first)).unwrap_or(0.0),
             None => layout.line_bounds().map_or(0.0, |bounds| f64::from(bounds[0])),
         };
         let mut warp = Self::on_path_oriented(shape, text_start, layout.vertical)?;
-        if let (Some((first, rest)), Kind::Path(frame)) = (split, &mut warp.0)
-            && let Some(second) = rest.first()
-        {
-            let (upper, lower) = (f64::from(first.baseline), f64::from(second.baseline));
-            if upper.is_finite() && lower.is_finite() && lower > upper {
-                // Between the first line's bottom and the second line's top, so a caret or a
-                // selection spans the run its line is on.
-                let gap = (f64::from(first.baseline + first.descent) + f64::from(second.baseline - second.ascent)) / 2.0;
-                let split = if gap > upper && gap < lower { gap } else { (upper + lower) / 2.0 };
-                frame.lower = Some(LowerRun { split, shift: upper - lower, text_start: left(rest).unwrap_or(0.0) });
-            }
+        if let (Some((_, run)), Kind::Path(frame)) = (lower, &mut warp.0) {
+            frame.lower = Some(run);
         }
         Some(warp)
     }
@@ -198,6 +199,17 @@ impl Warp {
         Some(offset)
     }
 
+    /// Where a click at (`x`, `y`) lands in the laid-out text of path text: the text-space x of
+    /// [`Warp::path_text_x_near_text`] and, when the point is on the lower run of path text with
+    /// `lower_half`, the text-space y of its line (that run's x runs the other way round the path).
+    pub fn path_hit_near_text(&self, x: f64, y: f64, text_end: f64) -> Option<(f64, Option<f64>)> {
+        let Kind::Path(frame) = &self.0 else { return None };
+        match frame.lower_hit(x, y) {
+            Some((offset, line_y)) => Some((offset, Some(line_y))),
+            None => self.path_text_x_near_text(x, y, text_end).map(|offset| (offset, None)),
+        }
+    }
+
     /// Clip a decoration interval to an explicit path range.
     pub(crate) fn clip_decoration(&self, x0: f64, x1: f64) -> Option<(f64, f64)> {
         let Kind::Path(frame) = &self.0 else { return Some((x0, x1)) };
@@ -222,6 +234,17 @@ impl Warp {
         match &self.0 {
             Kind::Style(s) => s.apply(x, y),
             Kind::Path(p) => p.apply(x, y),
+        }
+    }
+
+    /// Maps a text-space point of the line whose baseline is at text-space `baseline`, which may
+    /// differ from `y` (a caret's or a selection's top and bottom, a shifted underline): path text
+    /// with `lower_half` puts the point on the run of its line, so a mark that reaches into the
+    /// neighbouring line's box stays on its own line's run.
+    pub fn apply_on_line(&self, x: f64, y: f64, baseline: f64) -> (f64, f64) {
+        match &self.0 {
+            Kind::Style(s) => s.apply(x, y),
+            Kind::Path(p) => p.apply_on_line(x, y, baseline),
         }
     }
 
@@ -363,13 +386,16 @@ struct PathFrame {
 /// the other way, with tops toward the other side of the path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LowerRun {
-    /// Text-space y between the first line's bottom and the second line's top: points below it
-    /// are on the lower run.
+    /// Text-space y halfway between the first two baselines: a line whose baseline is below it
+    /// is on the lower run. The lines' boxes overlap at ordinary leading, so a point is placed
+    /// by the baseline of its line, not by where its own y falls.
     split: f64,
     /// Added to a lower-run y so the second baseline sits on the path as the first one does.
     shift: f64,
     /// Left edge of the lower lines after alignment, where their one lap of capacity starts.
     text_start: f64,
+    /// Right end of the longest lower line.
+    text_end: f64,
 }
 
 impl PathFrame {
@@ -536,7 +562,12 @@ impl PathFrame {
 
     /// Maps horizontal or vertical line-space coordinates onto the deformed path baseline.
     fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        if let Some(lower) = self.lower_run(y) {
+        self.apply_on_line(x, y, y)
+    }
+
+    /// [`PathFrame::apply`] for a point of the line whose baseline is at `baseline`.
+    fn apply_on_line(&self, x: f64, y: f64, baseline: f64) -> (f64, f64) {
+        if let Some(lower) = self.lower_run(baseline) {
             let (p, t) = self.at(self.lower_arc(x));
             let y = y + lower.shift;
             // The lower run travels against the path: its tangent is `-t`.
@@ -551,9 +582,36 @@ impl PathFrame {
         }
     }
 
-    /// The lower run a text-space point at `y` belongs to, if any.
+    /// The lower run a text-space point at `y` belongs to, if any: `y` is its line's baseline.
     fn lower_run(&self, y: f64) -> Option<LowerRun> {
         self.lower.filter(|lower| !self.vertical && y > lower.split)
+    }
+
+    /// Where a click at (`x`, `y`) on the lower run lands in the lower lines' text space: the x
+    /// along them (nearer end of their text across a closed path's gap) and the y to find the line
+    /// by. `None` when the point is not on the lower run's side of the path: the lower lines
+    /// stand on the path with their tops toward the side opposite the first line's.
+    fn lower_hit(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let lower = self.lower.filter(|_| !self.vertical)?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let arc = self.project(x, y);
+        let (p, t) = self.at(arc);
+        let side = (x - p.0) * -t.1 + (y - p.1) * t.0;
+        if side.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let length = self.length();
+        let (lo, hi) = match self.range_length {
+            Some(span) => (0.0, span.min(length)),
+            None => (lower.text_start, lower.text_end.max(lower.text_start)),
+        };
+        let mut offset = (self.lower_arc(arc) - lo).rem_euclid(length) + lo;
+        if offset > hi {
+            offset = if offset - hi < lo + length - offset { hi } else { lo };
+        }
+        Some((offset, -side - lower.shift))
     }
 
     /// Arc length, in the direction of travel, where text-space `x` of a lower line lands: the
