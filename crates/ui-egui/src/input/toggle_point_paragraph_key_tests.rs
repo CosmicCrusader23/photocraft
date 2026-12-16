@@ -118,6 +118,30 @@ fn the_key_in_an_empty_new_layer_leaves_the_layer_below_alone() {
     assert!(h.state().ui.status_error, "the key reports that it did not run: {}", h.state().ui.status);
 }
 
+/// A Type Mask edit is not ended by the key: committing it would turn its glyphs into a selection and delete the
+/// working layer, and the command would then have no layer to act on.
+#[test]
+fn the_key_during_a_type_mask_edit_does_not_commit_it() {
+    let mut h = harness();
+    h.state_mut().session.edit_prefs(|prefs| {
+        prefs.shortcuts.insert(TOGGLE.into(), "Alt+Shift+F8".into());
+    });
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    crate::type_tool::edit_active(h.state_mut(), &ctx).unwrap();
+    let id = h.state().session.active().unwrap().active_layer.unwrap();
+    h.state_mut().ui.tool = crate::state::Tool::HorizontalTypeMask;
+    h.state_mut().ui.text_edit.as_mut().unwrap().mask = true;
+    let selection = h.state().session.active().unwrap().doc.selection.clone();
+
+    tap(&mut h);
+    assert!(h.state().ui.text_edit.as_ref().is_some_and(|e| e.mask), "the mask edit is still open");
+    let st = h.state().session.active().unwrap();
+    assert!(st.doc.layer(id).is_some(), "the working layer is still there");
+    assert_eq!(st.doc.selection, selection, "no selection was made from the glyphs");
+    assert!(matches!(shape(&h), TextShape::Box { .. }), "the command ran on the layer: {:?}", shape(&h));
+}
+
 #[test]
 fn one_assigned_key_converts_point_text_to_paragraph_text_and_back() {
     let mut h = harness();

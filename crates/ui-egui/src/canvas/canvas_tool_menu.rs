@@ -2148,10 +2148,16 @@ fn choose_type(app: &mut PhotocraftApp, ctx: &Context, command: &str) -> Result<
         // #19575: Clear deletes the selected characters as the Delete key does; the edit stays live.
         EDIT_CLEAR if app.ui.text_edit.is_some() => clear_selected_text(app)?,
         _ => {
+            let mut params = json!({});
             if ENDS_TYPE_EDIT.contains(&command) {
+                // Ending the edit deletes a new layer left empty and selects a neighbour, so name the edited
+                // layer first: the command then refuses instead of changing the neighbour.
+                if let Some(edited) = app.ui.text_edit.as_ref().filter(|e| !e.mask).map(|e| e.layer) {
+                    params["layer"] = json!(edited);
+                }
                 crate::type_tool::commit(app);
             }
-            crate::menus::invoke(app, ctx, command, json!({}))?;
+            crate::menus::invoke(app, ctx, command, params)?;
         }
     }
     Ok(())

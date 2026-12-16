@@ -1072,7 +1072,9 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, command: &CommandRe
             // A command that may stop the layer being type ends a running edit first, as the type menu's
             // rows do; otherwise the edit stays open over a layer its session no longer owns.
             let mut params = if command.params.is_null() { json!({}) } else { command.params.clone() };
-            if crate::canvas_tool_menu::ENDS_TYPE_EDIT.contains(&id) {
+            // A Type Mask edit stays open: committing it turns the glyphs into a selection and deletes its working
+            // layer, which leaves the command nothing to act on.
+            if crate::canvas_tool_menu::ENDS_TYPE_EDIT.contains(&id) && !app.ui.text_edit.as_ref().is_some_and(|e| e.mask) {
                 // The command acts on the edited layer. Ending the edit deletes a new layer left empty and selects
                 // a neighbour, so name the layer now: the command then refuses instead of changing the neighbour.
                 if let Some(edited) = app.ui.text_edit.as_ref().map(|e| e.layer)
