@@ -513,7 +513,7 @@ impl Ex<'_> {
         // Only horizontal text with a second line has lines on the lower half to lose.
         if matches!(&t.shape, photocraft_doc::text::TextShape::Path { path, lower_half: true, .. } if path.closed)
             && t.orientation != photocraft_doc::text::Orientation::Vertical
-            && t.text.contains(['\n', '\r'])
+            && t.text.split_once(['\n', '\r']).is_some_and(|(_, rest)| rest.chars().any(|c| c != '\n' && c != '\r'))
         {
             self.warnings.push(format!(
                 "layer \"{}\": path text with its lower lines on the lower half is saved as ordinary path text (PSD has no such setting)",

@@ -643,6 +643,9 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         if *current_lower_half && vertical {
             // Kept in the layer, but the lines after the first stay on the first line's run until the type is horizontal.
             result["note"] = json!("lowerHalf is saved but has no effect on vertical type");
+        } else if *current_lower_half && !path.closed {
+            // Only a closed path has a lower half; the setting is kept for when the path is closed.
+            result["note"] = json!("lowerHalf is saved but has no effect on an open path");
         }
         Ok(result)
     })
@@ -1289,7 +1292,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "type.setPathPlacement",
             "Set Path Placement",
             &[],
-            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?,"lowerHalf":bool? (on a closed path of horizontal type, the lines after the first run upright along the half opposite the start; the result carries a note when it is set on vertical type, where it has no effect)}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
+            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?,"lowerHalf":bool? (on a closed path of horizontal type, the lines after the first run upright along the half opposite the start; the result carries a note when it is set on vertical type or an open path, where it has no effect)}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
             is_path_placement_text,
             set_path_placement
         ),

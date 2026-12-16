@@ -1115,6 +1115,8 @@ fn path_placement_lower_half_reads_the_second_line_left_to_right_below() {
     })
     .unwrap();
     let open = lines(&s);
-    s.execute("type.setPathPlacement", json!({"lowerHalf": true})).unwrap();
+    let r = s.execute("type.setPathPlacement", json!({"lowerHalf": true})).unwrap();
     assert_eq!(lines(&s), open);
+    assert_eq!(r["lowerHalf"], json!(true));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("open path")), "the result says it has no effect: {r}");
 }
