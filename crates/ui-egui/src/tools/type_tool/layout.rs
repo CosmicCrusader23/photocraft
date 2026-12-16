@@ -492,8 +492,7 @@ pub(super) fn is_vertical(app: &PhotocraftApp, id: LayerId) -> bool {
 /// carets, selections and hits go through it.
 pub(super) fn path_warp(app: &PhotocraftApp, id: LayerId, l: &TextLayout) -> Option<Warp> {
     let t = text_layer(&app.session.active()?.doc, id)?;
-    let text_start = l.line_bounds().map_or(0.0, |bounds| f64::from(bounds[0]));
-    Warp::on_path_oriented(&t.shape, text_start, l.vertical)
+    Warp::on_path_for_layout(&t.shape, l)
 }
 
 /// A line-space point (along the line, across it) in document space: the line turns to text space, bends along the

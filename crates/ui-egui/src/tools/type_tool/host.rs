@@ -226,7 +226,7 @@ impl TextEditorHost for LayerHost<'_> {
             let quad = |p: f32, q: f32| [g.at(p, top), g.at(q, top), g.at(q, bot), g.at(p, bot)];
             if let Some(w) = &g.warp {
                 // On a path each glyph turns on its own; glyphs past the path's end are not drawn, so neither is their highlight.
-                for (p, q) in xs.into_iter().filter(|&(p, q)| w.place_glyph(f64::from(p + q) / 2.0) != Placement::Hidden) {
+                for (p, q) in xs.into_iter().filter(|&(p, q)| w.place_glyph_at(f64::from(p + q) / 2.0, f64::from(ln.baseline)) != Placement::Hidden) {
                     out.push(quad(p, q));
                 }
             } else if x0 < x1 {

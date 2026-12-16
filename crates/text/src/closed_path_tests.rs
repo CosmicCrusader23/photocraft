@@ -108,7 +108,7 @@ fn closed_path_alignment_uses_one_lap_from_the_text_left_edge() {
     let p = ellipse();
     let length = PathFrame::new(&p, 0.0, None, false).unwrap().length();
     for left in [-length / 2.0, -length, 0.0] {
-        let shape = TextShape::Path { path: p.clone(), start: (length - 5.0) as f32, end: None, flip: false };
+        let shape = TextShape::Path { path: p.clone(), start: (length - 5.0) as f32, end: None, flip: false, lower_half: false };
         let warp = Warp::on_path_with_text_start(&shape, left).unwrap();
         assert!(matches!(warp.place_glyph(left + 0.5), Placement::Frame(_)));
         assert!(matches!(warp.place_glyph(left + length - 0.5), Placement::Frame(_)));
@@ -140,7 +140,7 @@ fn caret_projection_roundtrips_closed_seams_and_open_offsets() {
     let length = PathFrame::new(&p, 0.0, None, false).unwrap().length();
     for flip in [false, true] {
         for left in [0.0, -length / 2.0, -length] {
-            let shape = TextShape::Path { path: p.clone(), start: (length - 20.0) as f32, end: None, flip };
+            let shape = TextShape::Path { path: p.clone(), start: (length - 20.0) as f32, end: None, flip, lower_half: false };
             let w = Warp::on_path_with_text_start(&shape, left).unwrap();
             for x in [left + 0.5, left + 50.0, left + length / 2.0, left + length - 0.5] {
                 let point = w.apply(x, 0.0);
@@ -148,7 +148,7 @@ fn caret_projection_roundtrips_closed_seams_and_open_offsets() {
                 assert!((actual - x).abs() < 1e-6, "caret must not jump to start after seam: {actual} vs {x}");
             }
         }
-        let shape = TextShape::Path { path: Subpath::polyline(&[(0.0, 0.0), (100.0, 0.0)]), start: 25.0, end: None, flip };
+        let shape = TextShape::Path { path: Subpath::polyline(&[(0.0, 0.0), (100.0, 0.0)]), start: 25.0, end: None, flip, lower_half: false };
         let w = Warp::on_path(&shape).unwrap();
         let x = w.path_text_x(40.0, 0.0).unwrap();
         assert!((x - if flip { 35.0 } else { 15.0 }).abs() < 1e-9);
@@ -160,7 +160,7 @@ fn caret_projection_roundtrips_closed_seams_and_open_offsets() {
 fn explicit_range_caret_uses_range_origin_across_seam() {
     let path = Subpath::polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
     for flip in [false, true] {
-        let shape = TextShape::Path { path: path.clone(), start: 390.0, end: Some(470.0), flip };
+        let shape = TextShape::Path { path: path.clone(), start: 390.0, end: Some(470.0), flip, lower_half: false };
         for left in [20.0, 40.0] {
             let w = Warp::on_path_with_text_start(&shape, left).unwrap();
             for x in [left, 60.0, 79.0] {
@@ -179,7 +179,7 @@ fn explicit_range_caret_uses_range_origin_across_seam() {
 fn explicit_range_caret_chooses_nearest_endpoint_across_both_sides_of_gap() {
     let path = Subpath::polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
     for flip in [false, true] {
-        let shape = TextShape::Path { path: path.clone(), start: 390.0, end: Some(790.0), flip };
+        let shape = TextShape::Path { path: path.clone(), start: 390.0, end: Some(790.0), flip, lower_half: false };
         for left in [20.0, 40.0] {
             let w = Warp::on_path_with_text_start(&shape, left).unwrap();
             let expected_at_1 = if (left - 1.0) < 21.0 { left } else { 380.0 };
@@ -190,4 +190,68 @@ fn explicit_range_caret_chooses_nearest_endpoint_across_both_sides_of_gap() {
             }
         }
     }
+}
+
+/// Where a placed glyph's text-space point (`x`, `y`) lands.
+fn at(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// #19136: with `lower_half`, the second line of type on a closed path runs along the half
+/// opposite the start, left to right and upright on screen, with its baseline on the path; the
+/// first line keeps its place, and an open path or a single line is laid out as before.
+#[test]
+fn lower_half_puts_the_lines_after_the_first_upright_opposite_the_start() {
+    let line = |baseline: f32, x0: f32, x1: f32| crate::layout::LineInfo { range: 0..0, baseline, x0, x1, ascent: 16.0, descent: 4.0, paragraph: 0 };
+    let two = crate::TextLayout { lines: vec![line(0.0, -30.0, 30.0), line(24.0, -40.0, 40.0)], ..Default::default() };
+    let one = crate::TextLayout { lines: vec![line(0.0, -30.0, 30.0)], ..Default::default() };
+    let shape = |lower_half: bool, closed: bool, end: Option<f32>| {
+        let mut path = ellipse();
+        path.closed = closed;
+        TextShape::Path { path, start: 0.0, end, flip: false, lower_half }
+    };
+    let frame = |w: &Warp, cx: f64, baseline: f64| match w.place_glyph_at(cx, baseline) {
+        Placement::Frame(m) => m,
+        other => panic!("cx {cx} baseline {baseline}: {other:?}"),
+    };
+    // The ellipse runs clockwise on screen from its top (100, 0); its bottom is (100, 120).
+    let off = Warp::on_path_for_layout(&shape(false, true, None), &two).unwrap();
+    let on = Warp::on_path_for_layout(&shape(true, true, None), &two).unwrap();
+    for cx in [-20.0, 0.0, 20.0] {
+        assert_eq!(frame(&on, cx, 0.0), frame(&off, cx, 0.0), "the first line stays where it was");
+    }
+    let before = at(frame(&off, 0.0, 24.0), 0.0, 24.0);
+    assert!(before.1 < 60.0, "without the option the second line follows the first round the top: {before:?}");
+
+    let m = frame(&on, 0.0, 24.0);
+    let base = at(m, 0.0, 24.0);
+    assert!((base.0 - 100.0).abs() < 1.0 && (base.1 - 120.0).abs() < 1.0, "centred on the bottom, baseline on the path: {base:?}");
+    assert!(m[0] > 0.99 && m[3] > 0.99, "upright on screen: {m:?}");
+    let (left, right) = (at(frame(&on, -20.0, 24.0), -20.0, 24.0), at(frame(&on, 20.0, 24.0), 20.0, 24.0));
+    assert!(left.0 < base.0 && base.0 < right.0, "reads left to right: {left:?} {base:?} {right:?}");
+    assert!(left.1 > 60.0 && right.1 > 60.0, "on the lower half: {left:?} {right:?}");
+    // Carets and decorations go through `apply`: the same place as the glyph, and the top of
+    // the second line (ascent 16 above its baseline) is still on the lower run, toward the centre.
+    for cx in [-20.0, 0.0, 20.0] {
+        let p = on.apply(cx, 24.0);
+        let q = at(frame(&on, cx, 24.0), cx, 24.0);
+        assert!((p.0 - q.0).hypot(p.1 - q.1) < 1e-9, "{p:?} {q:?}");
+    }
+    let top = on.apply(0.0, 8.0);
+    assert!(top.1 > 60.0 && top.1 < base.1, "the second line's top points into the ellipse: {top:?}");
+
+    // An open path, or a single line, is laid out as before.
+    let open_off = Warp::on_path_for_layout(&shape(false, false, None), &two).unwrap();
+    let open_on = Warp::on_path_for_layout(&shape(true, false, None), &two).unwrap();
+    assert_eq!(frame(&open_on, 0.0, 24.0), frame(&open_off, 0.0, 24.0));
+    let single = Warp::on_path_for_layout(&shape(true, true, None), &one).unwrap();
+    assert_eq!(frame(&single, 0.0, 0.0), frame(&off, 0.0, 0.0));
+
+    // With an explicit range the lower line takes the stretch opposite the first line's: a
+    // glyph mirrors the first line's glyph at the same place through the ellipse's centre.
+    let ranged = Warp::on_path_for_layout(&shape(true, true, Some(60.0)), &two).unwrap();
+    let upper = at(frame(&ranged, 45.0, 0.0), 45.0, 0.0);
+    let lower = at(frame(&ranged, 15.0, 24.0), 15.0, 24.0);
+    assert!((lower.0 - (200.0 - upper.0)).abs() < 1.0 && (lower.1 - (120.0 - upper.1)).abs() < 1.0, "{upper:?} {lower:?}");
+    assert_eq!(ranged.place_glyph_at(70.0, 24.0), Placement::Hidden, "past the range end");
 }

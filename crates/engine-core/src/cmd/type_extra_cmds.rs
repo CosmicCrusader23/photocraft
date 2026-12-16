@@ -496,7 +496,7 @@ fn attach_to_path(s: &mut Session, p: &Value) -> Result<Value> {
                 photocraft_text::warp::arc_length_at(&path, flip, q.x, q.y).ok_or_else(|| bad("the path has no length"))? as f32
             }
         };
-        t.shape = TextShape::Path { path, start, end: None, flip };
+        t.shape = TextShape::Path { path, start, end: None, flip, lower_half: false };
         Ok(start)
     })?;
     Ok(json!({"layer": id.0, "start": start, "flip": flip}))
@@ -514,8 +514,8 @@ pub fn type_path(t: &TextLayer) -> Option<Path> {
 /// Puts an edited [`type_path`] back into `t` (its text space), keeping where the type starts and
 /// which side it runs on. It must still be one subpath with two or more points.
 pub fn set_type_path(t: &mut TextLayer, edited: &Path) -> Result<()> {
-    let TextShape::Path { start, end, flip, .. } = &t.shape else { return Err(EngineError::Other("the type layer is not on a path".into())) };
-    let (start, end, flip) = (*start, *end, *flip);
+    let TextShape::Path { start, end, flip, lower_half, .. } = &t.shape else { return Err(EngineError::Other("the type layer is not on a path".into())) };
+    let (start, end, flip, lower_half) = (*start, *end, *flip, *lower_half);
     let [sub] = edited.subpaths.as_slice() else { return Err(EngineError::Other("type on a path follows one path".into())) };
     if sub.knots.len() < 2 {
         return Err(EngineError::Other("type on a path needs a path of two or more points".into()));
@@ -530,7 +530,7 @@ pub fn set_type_path(t: &mut TextLayer, edited: &Path) -> Result<()> {
     if !knots.iter().all(|k| [k.anchor, k.in_ctrl, k.out_ctrl].iter().all(|q| q.x.is_finite() && q.y.is_finite())) {
         return Err(EngineError::Other("the path cannot be mapped into the type layer".into()));
     }
-    t.shape = TextShape::Path { path: Subpath { closed: sub.closed, knots, op: sub.op }, start, end, flip };
+    t.shape = TextShape::Path { path: Subpath { closed: sub.closed, knots, op: sub.op }, start, end, flip, lower_half };
     Ok(())
 }
 
@@ -574,6 +574,7 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .transpose()?;
     let flip = p.get("flip").map(|v| v.as_bool().ok_or_else(|| bad("flip must be a boolean"))).transpose()?;
+    let lower_half = p.get("lowerHalf").map(|v| v.as_bool().ok_or_else(|| bad("lowerHalf must be a boolean"))).transpose()?;
     let id = layer_param(s, p)?;
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
     let locks = doc.effective_locks(id);
@@ -581,7 +582,7 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("the type layer's position is locked".into()));
     }
     with_text(s, p, "Set Path Placement", |t, _| {
-        let TextShape::Path { path, start: current_start, end: current_end, flip: current_flip } = &mut t.shape else {
+        let TextShape::Path { path, start: current_start, end: current_end, flip: current_flip, lower_half: current_lower_half } = &mut t.shape else {
             return Err(EngineError::Other("the type layer is not path text".into()));
         };
         let mut new_end = end.unwrap_or(*current_end);
@@ -634,7 +635,10 @@ fn set_path_placement(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(flip) = flip {
             *current_flip = flip;
         }
-        Ok(json!({"start": *current_start, "end": *current_end, "flip": *current_flip}))
+        if let Some(lower_half) = lower_half {
+            *current_lower_half = lower_half;
+        }
+        Ok(json!({"start": *current_start, "end": *current_end, "flip": *current_flip, "lowerHalf": *current_lower_half}))
     })
 }
 
@@ -1279,7 +1283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "type.setPathPlacement",
             "Set Path Placement",
             &[],
-            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
+            r##"{"layer":id? (default active Type layer),"start":finite f32 arc-length pixels?,"end":finite f32 arc-length pixels|null?,"flip":bool?,"lowerHalf":bool? (on a closed path, the lines after the first run upright along the half opposite the start)}. Updates existing path text; omitted values are preserved. Offsets are text-space pixels in the current travel direction. end:null clears the limit and restores legacy placement; an explicit end must be at least start. Position-locked and fully locked layers are rejected."##,
             is_path_placement_text,
             set_path_placement
         ),

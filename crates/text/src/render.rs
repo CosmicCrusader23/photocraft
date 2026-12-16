@@ -208,8 +208,7 @@ fn is_bold(layout: &TextLayout, g: &PlacedGlyph) -> bool {
 /// Whether a path boundary hides any drawable glyph.
 /// Uses the same glyph centers and placement rules as rasterization.
 pub fn path_overflows(layout: &TextLayout, shape: &photocraft_doc::text::TextShape) -> bool {
-    let left = layout.line_bounds().map_or(0.0, |bounds| f64::from(bounds[0]));
-    let Some(warp) = Warp::on_path_oriented(shape, left, layout.vertical) else { return false };
+    let Some(warp) = Warp::on_path_for_layout(shape, layout) else { return false };
     layout.glyphs.iter().any(|glyph| glyph_is_placed(layout, glyph, None) && !glyph_is_placed(layout, glyph, Some(&warp)))
 }
 
@@ -227,7 +226,7 @@ fn glyph_is_placed(layout: &TextLayout, g: &PlacedGlyph, warp: Option<&Warp>) ->
         return false;
     }
     if let Some(w) = warp
-        && matches!(w.place_glyph(glyph_center(layout, g, &font, face.size_px, &coords)), Placement::Hidden)
+        && matches!(w.place_glyph_at(glyph_center(layout, g, &font, face.size_px, &coords), f64::from(g.y)), Placement::Hidden)
     {
         return false;
     }
@@ -480,7 +479,7 @@ fn place<'w>(
     let face_skew = layout.faces.get(g.face as usize).map_or(0.0, |f| f.skew_deg);
     let glyph = glyph_xform(layout, g, face_skew);
     // Type on a path moves each glyph rigidly: turned to the curve at its centre.
-    match warp.map(|w| w.place_glyph(glyph_center(layout, g, font, size_px, coords))) {
+    match warp.map(|w| w.place_glyph_at(glyph_center(layout, g, font, size_px, coords), f64::from(g.y))) {
         None | Some(Placement::Bend) => Some((glyph, warp)),
         Some(Placement::Hidden) => None,
         Some(Placement::Frame(m)) => Some((Xform(m).mul(&glyph), None)),
@@ -754,8 +753,7 @@ fn glyph_center(layout: &TextLayout, g: &PlacedGlyph, font: &skrifa::FontRef, si
 /// The deformation of a type layer: the path it runs along, or its Warp Text settings (None
 /// when neither applies).
 pub fn layout_deform(layout: &TextLayout, layer: &photocraft_doc::TextLayer) -> Option<Warp> {
-    let text_start = layout.line_bounds().map_or(0.0, |bounds| f64::from(bounds[0]));
-    Warp::on_path_oriented(&layer.shape, text_start, layout.vertical).or_else(|| layout_warp(layout, layer.warp.as_ref()))
+    Warp::on_path_for_layout(&layer.shape, layout).or_else(|| layout_warp(layout, layer.warp.as_ref()))
 }
 
 /// The warp to apply to `layout` (None when `warp` is absent, `warpNone` or flat).
@@ -1040,7 +1038,7 @@ pub fn glyph_outlines(layout: &TextLayout, transform: &Affine, warp: Option<&War
         let mut glyph = glyph_xform(layout, g, face.skew_deg);
         let mut bend = warp;
         if let Some(w) = warp {
-            match w.place_glyph(glyph_center(layout, g, &font, face.size_px, &coords)) {
+            match w.place_glyph_at(glyph_center(layout, g, &font, face.size_px, &coords), f64::from(g.y)) {
                 Placement::Bend => {}
                 Placement::Hidden => continue,
                 Placement::Frame(m) => {
@@ -1086,7 +1084,7 @@ mod tests {
             let layout = TextLayout { decorations: vec![DecorationRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 1.0, style: 0 }], ..Default::default() };
             for flip in [false, true] {
                 for (end, expected) in [(Some(30.0), Some((20.0, 30.0))), (Some(20.0), None), (None, Some((20.0, 60.0)))] {
-                    let shape = TextShape::Path { path: path.clone(), start: 20.0, end, flip };
+                    let shape = TextShape::Path { path: path.clone(), start: 20.0, end, flip, lower_half: false };
                     let warp = Warp::on_path(&shape).unwrap();
                     let mut bounds = Bounds::default();
                     draw(&layout, &Xform::IDENTITY, &mut bounds, None, Some(&warp), &[]);
