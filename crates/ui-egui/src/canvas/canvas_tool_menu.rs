@@ -365,8 +365,14 @@ pub const FAUX_ITALIC: &str = "type.fauxItalic";
 pub const LAYER_STYLE: &str = "layer.layerStyle.blendingOptions";
 
 /// Type edit rows that act on the whole layer (it may stop being type): the edit ends first.
-const ENDS_TYPE_EDIT: [&str; 5] =
-    ["type.rasterizeTypeLayer", "type.createWorkPath", "type.convertToShape", "type.convertToParagraphText", "type.convertToPointText"];
+pub(crate) const ENDS_TYPE_EDIT: [&str; 6] = [
+    "type.rasterizeTypeLayer",
+    "type.createWorkPath",
+    "type.convertToShape",
+    "type.convertToParagraphText",
+    "type.convertToPointText",
+    "type.togglePointParagraph",
+];
 
 /// The pasteboard menu's Select Custom Color… row.
 pub const PASTEBOARD_PICK: &str = "pasteboard.selectCustomColor";

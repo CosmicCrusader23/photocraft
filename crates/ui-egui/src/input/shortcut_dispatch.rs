@@ -302,6 +302,10 @@ pub(crate) fn command_rows(app: &PhotocraftApp) -> Vec<CommandDef> {
         if def.paths.is_empty() && crate::move_hover::boundary_command(&def.command.id).is_some() {
             def.paths.push(vec!["Tools".into(), def.label.clone()]);
         }
+        // The one key for both type conversions is in no menu; it is filed under Type, beside them (#11645).
+        if def.paths.is_empty() && def.command.id == "type.togglePointParagraph" {
+            def.paths.push(vec!["Type".into(), def.label.clone()]);
+        }
         push_row(&mut rows, &mut index, def);
     }
 
@@ -1065,7 +1069,19 @@ fn dispatch_as(app: &mut PhotocraftApp, ctx: &egui::Context, command: &CommandRe
             let opened = if last { crate::adjust_dialog::open_last(app, id) } else { crate::adjust_dialog::open(app, id) };
             opened.map(|_| serde_json::Value::Null)
         } else {
-            let params = if command.params.is_null() { json!({}) } else { command.params.clone() };
+            // A command that may stop the layer being type ends a running edit first, as the type menu's
+            // rows do; otherwise the edit stays open over a layer its session no longer owns.
+            let mut params = if command.params.is_null() { json!({}) } else { command.params.clone() };
+            if crate::canvas_tool_menu::ENDS_TYPE_EDIT.contains(&id) {
+                // The command acts on the edited layer. Ending the edit deletes a new layer left empty and selects
+                // a neighbour, so name the layer now: the command then refuses instead of changing the neighbour.
+                if let Some(edited) = app.ui.text_edit.as_ref().map(|e| e.layer)
+                    && params.get("layer").is_none()
+                {
+                    params["layer"] = json!(edited);
+                }
+                crate::type_tool::commit(app);
+            }
             crate::menus::invoke(app, ctx, id, params)
         };
         match r {
