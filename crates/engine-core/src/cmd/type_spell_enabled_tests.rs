@@ -6,6 +6,9 @@ use serde_json::json;
 
 use crate::Session;
 
+#[path = "type_spell_as_you_type_tests.rs"]
+mod as_you_type_tests;
+
 pub(super) const CMD: &str = "edit.checkSpelling";
 
 /// A white document with only its Background, as File > New makes one.

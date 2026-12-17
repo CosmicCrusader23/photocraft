@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use parley::{FontData, FontFamily, FontFeatures, FontStyle, FontVariations, FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
 use photocraft_doc::TextLayer;
-use photocraft_doc::text::{Caps, CharStyle, FontBaseline, Kerning, Orientation, ParagraphStyle, TextShape};
+use photocraft_doc::text::{Caps, CharStyle, FontBaseline, Kerning, ListKind, Orientation, ParagraphList, ParagraphStyle, TextShape};
 use skrifa::raw::types::Tag;
 
 use crate::fonts::FontDb;
@@ -120,6 +120,9 @@ pub struct LineInfo {
     /// Visual extent along the baseline.
     pub x0: f32,
     pub x1: f32,
+    /// Where the line's list marker ends, after the space it hangs; `None` for a line without a marker. The caret of an
+    /// empty list item is there.
+    pub marker_end: Option<f32>,
     pub ascent: f32,
     pub descent: f32,
     pub paragraph: usize,
@@ -268,13 +271,9 @@ impl TextLayout {
         let li = self.lines.iter().position(|l| offset >= l.range.start && offset <= l.range.end).unwrap_or(self.lines.len().saturating_sub(1));
         match self.lines.get(li) {
             Some(l) => {
-                let x = self
-                    .clusters
-                    .iter()
-                    .filter(|c| c.line == li && c.range.end == offset)
-                    .map(|c| if c.rtl { c.x } else { c.x + c.advance })
-                    .next()
-                    .unwrap_or(l.x1);
+                let after = self.clusters.iter().filter(|c| c.line == li && c.range.end == offset).map(|c| if c.rtl { c.x } else { c.x + c.advance }).next();
+                let empty_item = || self.clusters.iter().all(|c| c.line != li).then_some(l.marker_end).flatten();
+                let x = after.or_else(empty_item).unwrap_or(l.x1);
                 let (top, bottom) = span(l);
                 (x, top, bottom)
             }
@@ -376,12 +375,14 @@ impl Layouter {
             area,
         };
         let mut flow = Flow::default();
+        let mut list = None;
         for (pi, prange) in split_paragraphs(&t.text).into_iter().enumerate() {
             if flow.stop {
                 break;
             }
             let ps = paras[run_index_at(&para_starts, prange.start)].style.clone();
-            self.layout_paragraph(fonts, &mut out, &mut flow, Para::new(&env, fonts, pi, prange, ps));
+            let marker = list_marker(ps.list, &mut list);
+            self.layout_paragraph(fonts, &mut out, &mut flow, Para::new(&env, fonts, pi, prange, ps, &marker));
         }
         out.styles = styles;
         out.run_starts = run_starts;
@@ -397,6 +398,7 @@ impl Layouter {
             flow.pending_space += para.ps.space_before_pt * env.k;
         }
         let nlines = layout.len();
+        let rtl = layout.is_rtl();
         for (li, line) in layout.lines().enumerate() {
             // Area type: the slot the breaker gave this line.
             let slot = area_slots.get(li).copied();
@@ -404,7 +406,7 @@ impl Layouter {
                 flow.stop = true;
                 break;
             }
-            let Some(frame) = para.frame_line(&line, li, nlines, slot, flow) else {
+            let Some(frame) = para.frame_line(&line, li, nlines, rtl, slot, flow) else {
                 flow.stop = true;
                 break;
             };
@@ -416,6 +418,37 @@ impl Layouter {
         }
         flow.pending_space += para.ps.space_after_pt * env.k;
     }
+}
+
+/// The marker drawn before the first line of a paragraph with list style `item`: "1. " and "a) " count the paragraphs
+/// of one kind in a row, a bullet repeats its character. `previous` is the list kind and count of the paragraph before,
+/// and becomes this one's.
+fn list_marker(item: Option<ParagraphList>, previous: &mut Option<(ListKind, usize)>) -> String {
+    let Some(item) = item else {
+        *previous = None;
+        return String::new();
+    };
+    let n = match *previous {
+        Some((kind, n)) if kind == item.kind => n.saturating_add(1),
+        _ => 1,
+    };
+    *previous = Some((item.kind, n));
+    match item.kind {
+        ListKind::Numbered => format!("{n}. "),
+        ListKind::Lettered => format!("{}) ", list_letters(n)),
+        ListKind::Bullet(c) => format!("{c} "),
+    }
+}
+
+/// Item `n` (from 1) of a lettered list: a to z, then aa, ab, …
+fn list_letters(mut n: usize) -> String {
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    letters.into_iter().rev().collect()
 }
 
 /// What a layout run shares between its paragraphs.
@@ -463,6 +496,10 @@ struct Slot {
     row: usize,
     span: usize,
 }
+
+#[cfg(test)]
+#[path = "list_marker_tests.rs"]
+mod list_marker_tests;
 
 #[cfg(test)]
 mod tests {
@@ -544,5 +581,23 @@ mod tests {
         assert!(feature_list(&style, real).iter().any(|feature| feature == "\"smcp\" 1"));
         assert_eq!(synthetic, SmallCapsMode::Synthetic);
         assert!(!feature_list(&style, synthetic).iter().any(|feature| feature == "\"smcp\" 1"));
+    }
+
+    #[test]
+    fn opening_marks_outside_the_spacing_list_are_still_opening_punctuation() {
+        for c in ['「', '（', '〝', '〚', '｟', '｢', '(', '['] {
+            assert!(super::shaping::is_opening_punctuation(c), "{c:?}");
+        }
+        for c in ['君', '。', '」', '\u{3000}', '〞'] {
+            assert!(!super::shaping::is_opening_punctuation(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn glue_characters_keep_the_line_from_ending_on_them() {
+        for c in ['\u{2060}', '\u{FEFF}', '\u{A0}', '\u{202F}', '\u{2011}', '\u{200D}'] {
+            assert!(super::shaping::is_no_break_glue(c), "{c:?}");
+        }
+        assert!(!super::shaping::is_no_break_glue(' '));
     }
 }

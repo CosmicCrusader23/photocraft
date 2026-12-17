@@ -43,6 +43,8 @@ struct KernSlot {
 pub(super) struct LineFrame {
     pub(super) index: usize,
     pub(super) last: bool,
+    /// Whether the paragraph's direction is right-to-left: its lines start at their right end.
+    pub(super) rtl: bool,
     /// The slot the area breaker gave this line.
     pub(super) slot: Option<Slot>,
     pub(super) baseline: f32,
@@ -96,6 +98,8 @@ struct LineState {
     /// Horizontal-scale growth and kerning along the line.
     extra: f32,
     owners: Owners,
+    /// Where the line's list marker ends, with the end of its last character in the text.
+    marker_end: Option<(usize, f32)>,
 }
 
 /// The slot (character) each of the line's clusters, glyphs and decoration ends belongs to, in
@@ -155,7 +159,7 @@ fn collect_kern_slots(line: &Line<'_>, para: &Para<'_>) -> Vec<KernSlot> {
                 coords: run.normalized_coords().to_vec(),
                 size: run.font_size(),
                 rtl: c.is_rtl(),
-                blank: c.text_range().end <= para.prefix.len()
+                blank: c.text_range().end <= para.mark_len
                     || match &hidden {
                         Some(h) => h.binary_search(&c.text_range().start).is_ok(),
                         None => first.is_none() || c.is_space_or_nbsp(),
@@ -457,10 +461,19 @@ impl Para<'_> {
     fn line_start(&self, f: &LineFrame, offset: f32, adv: f32, line_kern: f32) -> f32 {
         if !self.env.wraps {
             let span = self.env.path_range.unwrap_or(0.0);
-            let target = match self.ps.align {
-                TextAlign::Center | TextAlign::JustifyCenter => (span - adv - line_kern) / 2.0,
-                TextAlign::Right | TextAlign::JustifyRight => span - adv - line_kern,
-                _ => self.indent_start,
+            // A paragraph's first line starts the first-line indent in from its start edge, as on
+            // box lines: left-to-right, a left-aligned line moves right by all of it and a centred
+            // one by half; right-to-left, the start is the right end, so a right-aligned line
+            // moves left by all of it, a centred one by half, and a left-aligned one stays
+            // (#11111).
+            let first = if f.index == 0 { self.first_indent } else { 0.0 };
+            let target = match (self.ps.align, f.rtl) {
+                (TextAlign::Center | TextAlign::JustifyCenter, false) => (span + first - adv - line_kern) / 2.0,
+                (TextAlign::Center | TextAlign::JustifyCenter, true) => (span - first - adv - line_kern) / 2.0,
+                (TextAlign::Right | TextAlign::JustifyRight, false) => span - adv - line_kern,
+                (TextAlign::Right | TextAlign::JustifyRight, true) => span - first - adv - line_kern,
+                (_, false) => self.indent_start + first,
+                (_, true) => self.indent_start,
             };
             return target - offset;
         }
@@ -514,7 +527,7 @@ impl Para<'_> {
     }
 
     /// Where line `index` of `nlines` goes, advancing `flow` past it; `None` if a box clips it.
-    pub(super) fn frame_line(&self, line: &Line<'_>, index: usize, nlines: usize, slot: Option<Slot>, flow: &mut Flow) -> Option<LineFrame> {
+    pub(super) fn frame_line(&self, line: &Line<'_>, index: usize, nlines: usize, rtl: bool, slot: Option<Slot>, flow: &mut Flow) -> Option<LineFrame> {
         let env = self.env;
         let LineMetrics { ascent, descent, leading } = line_metrics(line, env.styles, &self.ps, env.k, self.first_style(), env.vertical);
         let (box_x, box_y, box_w, box_h) = env.box_rect;
@@ -542,7 +555,7 @@ impl Para<'_> {
             return None;
         }
         flow.prev_baseline = Some(baseline);
-        Some(LineFrame { index, last: index + 1 == nlines, slot, baseline, ascent, descent })
+        Some(LineFrame { index, last: index + 1 == nlines, rtl, slot, baseline, ascent, descent })
     }
 
     /// Appends one line's clusters, glyphs, decorations and `LineInfo` to `out`.
@@ -558,7 +571,14 @@ impl Para<'_> {
         let dx = self.line_start(f, m.offset, adv, line_kern + growth);
         let lc = LineCtx { dx, baseline: f.baseline, slots: &slots, kern_px: &kern_px, line_index: out.lines.len() };
         let (g0, c0, d0) = (out.glyphs.len(), out.clusters.len(), out.decorations.len());
-        let mut state = LineState { cursors: kern_cursors(line, &slots), seen_runs: Vec::new(), vinfo: Vec::new(), extra: 0.0, owners: Owners::default() };
+        let mut state = LineState {
+            cursors: kern_cursors(line, &slots),
+            seen_runs: Vec::new(),
+            vinfo: Vec::new(),
+            extra: 0.0,
+            owners: Owners::default(),
+            marker_end: None,
+        };
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(gr) = item {
                 self.emit_run(out, &lc, &mut state, &gr);
@@ -588,6 +608,7 @@ impl Para<'_> {
             baseline: f.baseline,
             x0,
             x1: x0 + adv + state.extra - trailing_tabs - trailing_growth,
+            marker_end: state.marker_end.map(|(_, x)| x),
             ascent: f.ascent,
             descent: f.descent,
             paragraph: self.index,
@@ -614,7 +635,7 @@ impl Para<'_> {
         let run_x0 = lc.dx + gr.offset() + state.extra;
         if !state.seen_runs.contains(&run.index()) {
             state.seen_runs.push(run.index());
-            self.push_clusters(out, lc, run, hs, run_x0, &mut state.owners.clusters);
+            self.push_clusters(out, lc, run, hs, run_x0, state);
         }
         let first_glyph = state.owners.glyphs.len();
         self.push_glyphs(out, lc, state, gr, face, hs);
@@ -637,7 +658,7 @@ impl Para<'_> {
     }
 
     /// The caret clusters of a shaping run, with kerning and horizontal scale in their advances.
-    fn push_clusters(&self, out: &mut TextLayout, lc: &LineCtx<'_>, run: &Run<'_, RunBrush>, hs: f32, run_x0: f32, owners: &mut Vec<usize>) {
+    fn push_clusters(&self, out: &mut TextLayout, lc: &LineCtx<'_>, run: &Run<'_, RunBrush>, hs: f32, run_x0: f32, state: &mut LineState) {
         let mut cx = run_x0;
         let base = lc.slots.iter().position(|s| s.run == run.index()).unwrap_or(0);
         for (ci, c) in run.visual_clusters().enumerate() {
@@ -651,7 +672,10 @@ impl Para<'_> {
                     line: lc.line_index,
                     rtl: c.is_rtl(),
                 });
-                owners.push(base + ci);
+                state.owners.clusters.push(base + ci);
+            } else if r.end > self.mark_len && state.marker_end.is_none_or(|(end, _)| r.end > end) {
+                // A list marker's character has no caret stop; an empty item's caret goes after the last.
+                state.marker_end = Some((r.end, if c.is_rtl() { cx } else { cx + a }));
             }
             cx += a;
         }
