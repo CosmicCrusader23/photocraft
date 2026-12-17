@@ -429,6 +429,7 @@ macro_rules! spec {
 mod contents;
 mod filters;
 mod interpolation;
+pub(crate) mod mockup;
 mod placing;
 mod rendering;
 #[cfg(test)]
@@ -490,6 +491,14 @@ pub fn specs() -> Vec<CommandSpec> {
             r##"{"layer":id?} (default: combine selected layers)"##,
             not_smart,
             convert
+        ),
+        spec!(
+            "layer.convertToMockup",
+            "Convert to Mockup",
+            &["Layer"],
+            r#"{"mode":"auto|architecture|fabric","wallGuides":json,"wallBase":json}"#,
+            mockup::enabled,
+            mockup::convert
         ),
         spec!("layer.smartObjects.newSmartObjectViaCopy", "New Smart Object via Copy", SO, r##"{"layer":id?}"##, one_embedded_smart_unlocked, |s, p| {
             lock_all(s, &via_copy_target(s, p)?)?;
