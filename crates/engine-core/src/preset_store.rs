@@ -734,6 +734,10 @@ pub struct PresetStore {
     /// Group-write failures already warned about since the last complete sync: every later command
     /// retries the write, and one failure is reported once, not once per retry.
     sync_warned: HashSet<String>,
+    /// Tip files written by a group write that has not been saved yet. The presets still hold the
+    /// full bitmaps, so nothing stored references these; they stay on disk for the retry instead of
+    /// being deleted and encoded again after every command.
+    fresh_tips: HashSet<String>,
     /// Full tips loaded for brushes in use (behind a lock so `&Session` paths can load).
     cache: Mutex<TipCache>,
     /// The stored pattern last read in full, so painting with it again doesn't re-read its file
@@ -855,6 +859,7 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
         patterns: pattern_files,
         warnings: Vec::new(),
         sync_warned: HashSet::new(),
+        fresh_tips: HashSet::new(),
         cache: Mutex::new(TipCache { limit: TIP_CACHE_BYTES, ..Default::default() }),
         pattern_cache: Mutex::new(None),
     };
@@ -1209,9 +1214,14 @@ impl PresetStore {
                 Err(e) => self.warnings.push(format!("Couldn't delete brush presets file: {e}")),
             }
         }
-        // Tips nothing references any more.
+        // Tips nothing references any more. The tips of a group write that failed stay for the
+        // retry, unless everything is saved or the store is full (deleting them frees the space).
+        if full || !pending {
+            self.fresh_tips.clear();
+        }
         let used: HashSet<&String> = self.groups.values().flat_map(|g| g.tips.iter()).collect();
-        let unused: Vec<String> = self.tips.keys().filter(|h| !used.contains(h) && !pending_tips.contains(*h)).cloned().collect();
+        let unused: Vec<String> =
+            self.tips.keys().filter(|h| !used.contains(h) && !pending_tips.contains(*h) && !self.fresh_tips.contains(*h)).cloned().collect();
         for h in unused {
             match self.backend.remove(&tip_file(&h)) {
                 Ok(()) => drop(self.tips.remove(&h)),
@@ -1248,6 +1258,7 @@ impl PresetStore {
         }
         self.backend.write(&tip_file(h), &bytes)?;
         self.tips.insert(h.to_string(), bytes.len() as u64);
+        self.fresh_tips.insert(h.to_string());
         Ok(())
     }
 
@@ -1438,6 +1449,9 @@ impl PresetStore {
             set_stored(&mut p.brush, refs);
         }
         let presets = items.iter().map(|p| (**p).clone()).collect();
+        for h in &hashes {
+            self.fresh_tips.remove(h);
+        }
         self.groups.insert(file.to_string(), Synced { presets, tips: hashes, bytes: bytes.len() as u64, stale: false });
         Ok(())
     }

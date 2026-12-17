@@ -1391,6 +1391,68 @@ fn a_failed_group_write_changes_nothing_else_until_the_next_sync() {
     assert!(photocraft_paint::presets::find(&t.tools.presets, "Drop").is_none());
 }
 
+/// A [`MemBackend`] that refuses group files while `fail` is set and counts the tip files it
+/// writes and removes.
+#[derive(Clone, Default)]
+struct FlakyGroups {
+    mem: MemBackend,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tip_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tip_removes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PresetBackend for FlakyGroups {
+    fn list(&self) -> Result<Vec<(String, u64)>, String> {
+        self.mem.list()
+    }
+    fn read(&self, name: &str, max: u64) -> Result<Vec<u8>, String> {
+        self.mem.read(name, max)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if name.ends_with(GROUP_EXT) && self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(format!("{name}: disk error"));
+        }
+        if name.starts_with("tips/") {
+            self.tip_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.mem.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        if name.starts_with("tips/") {
+            self.tip_removes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.mem.remove(name)
+    }
+}
+
+/// A group write that keeps failing doesn't write and delete the group's new tips again after
+/// every command; once it can be written, the tips are kept.
+#[test]
+fn a_failing_group_write_does_not_rewrite_its_tips_on_every_sync() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let backend = FlakyGroups::default();
+    let mut s = crate::session();
+    s.attach_preset_store(open(Box::new(backend.clone())));
+    backend.fail.store(true, SeqCst);
+    std::sync::Arc::make_mut(&mut *s.tools.presets).push(sampled("Big", "Imported", tip8(8, 8, 1)));
+    s.brush_presets_changed();
+    s.sync_preset_store();
+    let (writes, removes) = (backend.tip_writes.load(SeqCst), backend.tip_removes.load(SeqCst));
+    assert!(writes > 0, "the tips were written before the group failed");
+    for _ in 0..5 {
+        s.sync_preset_store();
+    }
+    assert_eq!(backend.tip_writes.load(SeqCst), writes, "no tip is encoded and written again");
+    assert_eq!(backend.tip_removes.load(SeqCst), removes, "no tip is deleted and written again");
+    backend.fail.store(false, SeqCst);
+    s.sync_preset_store();
+    assert_eq!(backend.tip_writes.load(SeqCst), writes, "the retry reuses the tips on disk");
+    let mut t = crate::session();
+    let w = t.attach_preset_store(open(Box::new(backend.clone())));
+    assert!(w.is_empty(), "{w:?}");
+    assert!(photocraft_paint::presets::find(&t.tools.presets, "Big").is_some());
+}
+
 /// A symlink planted among the presets must not carry a managed write to its target: the
 /// document writer follows links on purpose, the store confines itself to its directory.
 #[cfg(unix)]
